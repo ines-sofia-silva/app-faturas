@@ -1,5 +1,12 @@
-import { type ChangeEvent, type FormEvent, useMemo, useRef, useState } from 'react'
+import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { BrowserQRCodeReader } from '@zxing/browser'
+import * as pdfjsLib from 'pdfjs-dist'
+
+import { findDuplicateInvoice } from './lib/invoiceDuplicates'
+import { parseInvoiceQr } from './lib/invoiceQr'
 import './App.css'
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString()
 
 type InvoiceStatus = 'Pendente' | 'Paga' | 'Em revisão' | 'Duplicada'
 
@@ -24,6 +31,12 @@ type InvoiceFormState = {
   date: string
   status: InvoiceStatus
   amount: string
+  nif: string
+  documentType: string
+  documentNumber: string
+  atcud: string
+  base: string
+  iva: string
 }
 
 const initialInvoices: Invoice[] = [
@@ -45,6 +58,12 @@ const defaultFormState: InvoiceFormState = {
   date: new Date().toISOString().slice(0, 10),
   status: 'Pendente',
   amount: '',
+  nif: '',
+  documentType: '',
+  documentNumber: '',
+  atcud: '',
+  base: '',
+  iva: '',
 }
 
 const statusOptions: InvoiceStatus[] = ['Pendente', 'Paga', 'Em revisão', 'Duplicada']
@@ -107,6 +126,10 @@ function App() {
   const [invoices, setInvoices] = useState<Invoice[]>(initialInvoices)
   const [formState, setFormState] = useState<InvoiceFormState>(defaultFormState)
   const [duplicateWarning, setDuplicateWarning] = useState('')
+  const [qrValidation, setQrValidation] = useState<{ errors: string[]; warnings: string[] }>({ errors: [], warnings: [] })
+  const [isScannerOpen, setIsScannerOpen] = useState(false)
+  const [showManualEntry, setShowManualEntry] = useState(false)
+  const [cameraError, setCameraError] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('Todas')
   const [sortKey, setSortKey] = useState<SortKey>('date')
@@ -114,6 +137,9 @@ function App() {
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string>(initialInvoices[0]?.id ?? '')
   const [activities, setActivities] = useState<Activity[]>(initialActivities)
   const formRef = useRef<HTMLFormElement | null>(null)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const cameraControlsRef = useRef<{ stop: () => void } | null>(null)
 
   const summaryCards = useMemo(() => buildSummaryCards(invoices), [invoices])
   const selectedInvoice = useMemo(
@@ -186,6 +212,194 @@ function App() {
     }
   }
 
+  const applyQrText = (nextQrText: string) => {
+    const result = parseInvoiceQr(nextQrText)
+
+    setQrValidation({ errors: result.errors, warnings: result.warnings })
+
+    const hasAnyParsedValue = Boolean(
+      result.fields.date ||
+      result.fields.amount !== undefined ||
+      result.fields.nif ||
+      result.fields.documentType ||
+      result.fields.documentNumber,
+    )
+
+    if (!hasAnyParsedValue) {
+      return
+    }
+
+    const amount = result.fields.amount ?? (Number(formState.amount) || 0)
+    const date = result.fields.date || formState.date
+    const ref = result.fields.documentNumber || formState.documentNumber || formState.ref || 'Sem referência'
+    const supplier = formState.supplier.trim() || 'Fornecedor a confirmar'
+
+    setInvoices((current) => {
+      const duplicateMatch = findDuplicateInvoice(current, { ref, supplier, date, amount })
+      const nextStatus: InvoiceStatus = duplicateMatch ? 'Duplicada' : 'Pendente'
+
+      const newInvoice: Invoice = {
+        id: globalThis.crypto?.randomUUID?.() ?? `INV-${Date.now()}`,
+        ref,
+        supplier,
+        date,
+        status: nextStatus,
+        amount,
+      }
+
+      if (duplicateMatch) {
+        setDuplicateWarning(
+          `Fatura duplicada: já existe uma referência ou registo com o mesmo fornecedor, data e valor.`,
+        )
+      }
+
+      setSelectedInvoiceId(newInvoice.id)
+      setActivities((activitiesCurrent) => [
+        {
+          id: `act-${Date.now()}`,
+          message: `Nova fatura lida por QR: ${ref}`,
+          timestamp: 'Agora',
+        },
+        ...activitiesCurrent,
+      ])
+
+      return [newInvoice, ...current]
+    })
+
+    setFormState((current) => ({
+      ...current,
+      date: result.fields.date || current.date,
+      amount: result.fields.amount !== undefined ? String(result.fields.amount) : current.amount,
+      nif: result.fields.nif || current.nif,
+      documentType: result.fields.documentType || current.documentType,
+      documentNumber: result.fields.documentNumber || current.documentNumber,
+      atcud: result.fields.atcud || current.atcud,
+      base: result.fields.base !== undefined ? String(result.fields.base) : current.base,
+      iva: result.fields.iva !== undefined ? String(result.fields.iva) : current.iva,
+      ref: result.fields.documentNumber || current.ref,
+    }))
+  }
+
+  const stopCameraScanner = () => {
+    cameraControlsRef.current?.stop()
+    cameraControlsRef.current = null
+    setIsScannerOpen(false)
+  }
+
+  const decodeQrFromPdf = async (file: File) => {
+    const reader = new BrowserQRCodeReader()
+    const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise
+
+    for (let pageIndex = 1; pageIndex <= pdf.numPages; pageIndex += 1) {
+      const page = await pdf.getPage(pageIndex)
+      const viewport = page.getViewport({ scale: 1.8 })
+      const canvas = document.createElement('canvas')
+      const context = canvas.getContext('2d')
+
+      if (!context) {
+        continue
+      }
+
+      canvas.width = viewport.width
+      canvas.height = viewport.height
+
+      await page.render({ canvas, canvasContext: context, viewport }).promise
+
+      try {
+        const result = await reader.decodeFromCanvas(canvas)
+        if (result) {
+          applyQrText(result.getText())
+          return
+        }
+      } catch {
+        // continue scanning remaining PDF pages
+      }
+    }
+
+    throw new Error('Nenhum QR válido encontrado no PDF.')
+  }
+
+  const handleCameraScan = async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Este navegador não suporta a câmara. Usa uma imagem ou PDF em vez disso.')
+      return
+    }
+
+    setCameraError('')
+
+    try {
+      const reader = new BrowserQRCodeReader()
+      const videoElement = videoRef.current
+
+      if (!videoElement) {
+        return
+      }
+
+      let deviceId: string | undefined
+
+      try {
+        const devices = await (reader as any).listVideoInputDevices?.() ?? (reader as any).getVideoInputDevices?.()
+        deviceId = devices?.[0]?.deviceId ?? undefined
+      } catch {
+        deviceId = undefined
+      }
+
+      setIsScannerOpen(true)
+
+      const controls = await reader.decodeFromVideoDevice(deviceId, videoElement, (result) => {
+        if (!result) {
+          return
+        }
+
+        const text = result.getText()
+        stopCameraScanner()
+        applyQrText(text)
+      })
+
+      cameraControlsRef.current = controls
+    } catch (error) {
+      console.error(error)
+      stopCameraScanner()
+      setCameraError('Não foi possível abrir a câmara no momento. Verifica as permissões do browser ou usa uma imagem/PDF.')
+    }
+  }
+
+  const handleImageUpload = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files ?? [])
+
+    if (!files.length) {
+      return
+    }
+
+    try {
+      const reader = new BrowserQRCodeReader()
+
+      for (const file of files) {
+        const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+
+        if (isPdf) {
+          await decodeQrFromPdf(file)
+        } else {
+          const result = await reader.decodeFromImageUrl(URL.createObjectURL(file))
+          applyQrText(result.getText())
+        }
+      }
+
+      setCameraError('')
+    } catch (error) {
+      console.error(error)
+      setCameraError('Não foi possível ler o QR de um ou mais ficheiros. Tenta outra imagem ou PDF.')
+    }
+
+    event.target.value = ''
+  }
+
+  useEffect(() => {
+    return () => {
+      stopCameraScanner()
+    }
+  }, [])
+
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
 
@@ -197,12 +411,11 @@ function App() {
       return
     }
 
-    const duplicateMatch = invoices.find((invoice) => {
-      const sameReference = invoice.ref.toLowerCase() === trimmedRef.toLowerCase()
-      const sameSupplierAndDate = invoice.supplier.toLowerCase() === trimmedSupplier.toLowerCase() && invoice.date === formState.date
-      const sameAmount = Math.abs(invoice.amount - amount) < 0.01
-
-      return sameReference || (sameSupplierAndDate && sameAmount)
+    const duplicateMatch = findDuplicateInvoice(invoices, {
+      ref: trimmedRef,
+      supplier: trimmedSupplier,
+      date: formState.date,
+      amount,
     })
 
     const nextStatus: InvoiceStatus = duplicateMatch ? 'Duplicada' : formState.status
@@ -276,6 +489,32 @@ function App() {
 
       return filtered
     })
+  }
+
+  const updateInvoiceField = (
+    id: string,
+    field: 'ref' | 'supplier' | 'date' | 'status' | 'amount',
+    value: string | InvoiceStatus | number,
+  ) => {
+    setInvoices((current) =>
+      current.map((invoice) => {
+        if (invoice.id !== id) {
+          return invoice
+        }
+
+        if (field === 'amount') {
+          return {
+            ...invoice,
+            amount: Number(value) || 0,
+          }
+        }
+
+        return {
+          ...invoice,
+          [field]: value,
+        }
+      }),
+    )
   }
 
   const handleSort = (nextSortKey: SortKey) => {
@@ -433,17 +672,51 @@ function App() {
                   visibleInvoices.map((invoice) => (
                     <tr
                       key={invoice.id}
-                      className={selectedInvoice?.id === invoice.id ? 'selected-row' : ''}
+                      className={[
+                        selectedInvoice?.id === invoice.id ? 'selected-row' : '',
+                        `status-row-${getStatusClassName(invoice.status)}`,
+                      ]
+                        .filter(Boolean)
+                        .join(' ')}
                       onClick={() => setSelectedInvoiceId(invoice.id)}
                     >
-                      <td>{invoice.ref}</td>
-                      <td>{invoice.supplier}</td>
-                      <td>{formatDate(invoice.date)}</td>
+                      <td>
+                        <input
+                          className="inline-edit-input"
+                          type="text"
+                          value={invoice.ref}
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={(event) => updateInvoiceField(invoice.id, 'ref', event.target.value)}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          className="inline-edit-input"
+                          type="text"
+                          value={invoice.supplier}
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={(event) => updateInvoiceField(invoice.id, 'supplier', event.target.value)}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          className="inline-edit-input"
+                          type="date"
+                          value={invoice.date}
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={(event) => updateInvoiceField(invoice.id, 'date', event.target.value)}
+                        />
+                      </td>
                       <td>
                         <select
                           className="status-select"
                           value={invoice.status}
-                          onChange={(event) => handleStatusChange(invoice.id, event.target.value as InvoiceStatus)}
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={(event) => {
+                            const nextStatus = event.target.value as InvoiceStatus
+                            updateInvoiceField(invoice.id, 'status', nextStatus)
+                            handleStatusChange(invoice.id, nextStatus)
+                          }}
                           aria-label={`Alterar status da fatura ${invoice.ref}`}
                         >
                           {statusOptions.map((status) => (
@@ -452,17 +725,25 @@ function App() {
                             </option>
                           ))}
                         </select>
-                        <span className={`status-badge ${getStatusClassName(invoice.status)}`}>
-                          {invoice.status}
-                        </span>
                       </td>
                       <td>
                         <div className="amount-actions">
-                          <span>{formatCurrency(invoice.amount)}</span>
+                          <input
+                            className="inline-edit-input amount-input"
+                            type="number"
+                            min="0.01"
+                            step="0.01"
+                            value={invoice.amount}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={(event) => updateInvoiceField(invoice.id, 'amount', Number(event.target.value))}
+                          />
                           <button
                             type="button"
                             className="delete-button"
-                            onClick={() => handleDeleteInvoice(invoice.id)}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              handleDeleteInvoice(invoice.id)
+                            }}
                             aria-label={`Remover fatura ${invoice.ref}`}
                           >
                             ×
@@ -486,79 +767,173 @@ function App() {
 
             <form ref={formRef} className="invoice-form" onSubmit={handleSubmit}>
               <div className="field-grid">
-                <label className="field">
-                  <span>Referência</span>
-                  <input
-                    name="ref"
-                    type="text"
-                    value={formState.ref}
-                    onChange={handleFieldChange}
-                    placeholder="FT-2026-0001"
-                  />
-                </label>
+                <div className="compact-actions">
+                  <button type="button" className="secondary-button" onClick={handleCameraScan}>
+                    Câmara
+                  </button>
+                  <button type="button" className="secondary-button" onClick={() => fileInputRef.current?.click()}>
+                    Ficheiro
+                  </button>
+                  <button type="button" className="secondary-button" onClick={() => setShowManualEntry((current) => !current)}>
+                    {showManualEntry ? 'Ocultar campos' : 'Inserir campos'}
+                  </button>
+                </div>
 
-                <label className="field">
-                  <span>Fornecedor</span>
-                  <input
-                    name="supplier"
-                    type="text"
-                    value={formState.supplier}
-                    onChange={handleFieldChange}
-                    placeholder="Nome do fornecedor"
-                  />
-                  {supplierSuggestions.length > 0 && (
-                    <div className="supplier-suggestions" aria-label="Fornecedores recentes">
-                      {supplierSuggestions.map((supplier) => (
-                        <button
-                          key={supplier}
-                          type="button"
-                          className="suggestion-chip"
-                          onClick={() => setFormState((current) => ({ ...current, supplier }))}
-                        >
-                          {supplier}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </label>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*,.pdf"
+                  multiple
+                  className="sr-only"
+                  onChange={handleImageUpload}
+                />
 
-                <label className="field">
-                  <span>Data</span>
-                  <input name="date" type="date" value={formState.date} onChange={handleFieldChange} />
-                </label>
+                {isScannerOpen && (
+                  <div className="scanner-panel">
+                    <video ref={videoRef} className="camera-preview" autoPlay playsInline muted />
+                    <button type="button" className="secondary-button" onClick={stopCameraScanner}>
+                      Fechar câmara
+                    </button>
+                  </div>
+                )}
 
-                <label className="field">
-                  <span>Status</span>
-                  <select name="status" value={formState.status} onChange={handleFieldChange}>
-                    {statusOptions.map((status) => (
-                      <option key={status} value={status}>
-                        {status}
-                      </option>
+                {cameraError && <div className="warning-banner">{cameraError}</div>}
+
+                {qrValidation.errors.length > 0 && (
+                  <div className="warning-banner">
+                    {qrValidation.errors.map((message) => (
+                      <div key={message}>{message}</div>
                     ))}
-                  </select>
-                </label>
+                  </div>
+                )}
 
-                <label className="field">
-                  <span>Valor</span>
-                  <input
-                    name="amount"
-                    type="number"
-                    min="0.01"
-                    step="0.01"
-                    value={formState.amount}
-                    onChange={handleFieldChange}
-                    placeholder="0.00"
-                  />
-                </label>
+                {qrValidation.warnings.length > 0 && (
+                  <div className="warning-banner warning-alert">
+                    {qrValidation.warnings.map((message) => (
+                      <div key={message}>{message}</div>
+                    ))}
+                  </div>
+                )}
+
+                {showManualEntry && (
+                  <>
+                    <label className="field">
+                      <span>Referência</span>
+                      <input
+                        name="ref"
+                        type="text"
+                        value={formState.ref}
+                        onChange={handleFieldChange}
+                        placeholder="FT-2026-0001"
+                      />
+                    </label>
+
+                    <label className="field">
+                      <span>Fornecedor</span>
+                      <input
+                        name="supplier"
+                        type="text"
+                        value={formState.supplier}
+                        onChange={handleFieldChange}
+                        placeholder="Nome do fornecedor"
+                      />
+                      {supplierSuggestions.length > 0 && (
+                        <div className="supplier-suggestions" aria-label="Fornecedores recentes">
+                          {supplierSuggestions.map((supplier) => (
+                            <button
+                              key={supplier}
+                              type="button"
+                              className="suggestion-chip"
+                              onClick={() => setFormState((current) => ({ ...current, supplier }))}
+                            >
+                              {supplier}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </label>
+
+                    <label className="field">
+                      <span>NIF emitente</span>
+                      <input name="nif" type="text" value={formState.nif} onChange={handleFieldChange} />
+                    </label>
+
+                    <label className="field">
+                      <span>Tipo de documento</span>
+                      <input
+                        name="documentType"
+                        type="text"
+                        value={formState.documentType}
+                        onChange={handleFieldChange}
+                      />
+                    </label>
+
+                    <label className="field">
+                      <span>N.º do documento</span>
+                      <input
+                        name="documentNumber"
+                        type="text"
+                        value={formState.documentNumber}
+                        onChange={handleFieldChange}
+                      />
+                    </label>
+
+                    <label className="field">
+                      <span>ATCUD</span>
+                      <input name="atcud" type="text" value={formState.atcud} onChange={handleFieldChange} />
+                    </label>
+
+                    <label className="field">
+                      <span>Data</span>
+                      <input name="date" type="date" value={formState.date} onChange={handleFieldChange} />
+                    </label>
+
+                    <label className="field">
+                      <span>Base</span>
+                      <input name="base" type="number" step="0.01" value={formState.base} onChange={handleFieldChange} />
+                    </label>
+
+                    <label className="field">
+                      <span>IVA</span>
+                      <input name="iva" type="number" step="0.01" value={formState.iva} onChange={handleFieldChange} />
+                    </label>
+
+                    <label className="field">
+                      <span>Status</span>
+                      <select name="status" value={formState.status} onChange={handleFieldChange}>
+                        {statusOptions.map((status) => (
+                          <option key={status} value={status}>
+                            {status}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="field">
+                      <span>Valor</span>
+                      <input
+                        name="amount"
+                        type="number"
+                        min="0.01"
+                        step="0.01"
+                        value={formState.amount}
+                        onChange={handleFieldChange}
+                        placeholder="0.00"
+                      />
+                    </label>
+                  </>
+                )}
               </div>
 
               {duplicateWarning && <div className="warning-banner">{duplicateWarning}</div>}
 
-              <div className="form-actions">
-                <button type="submit" className="primary-button full-width">
-                  Guardar fatura
-                </button>
-              </div>
+              {showManualEntry && (
+                <div className="form-actions">
+                  <button type="submit" className="primary-button full-width">
+                    Guardar fatura
+                  </button>
+                </div>
+              )}
             </form>
 
             <div className="detail-panel">
