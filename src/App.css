@@ -743,6 +743,63 @@ td {
   color: #64748b;
 }
 
+.auth-page {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(145deg, #eff6ff, #f8fafc);
+  padding: 24px;
+}
+
+.auth-card {
+  width: min(420px, 100%);
+  background: white;
+  border: 1px solid #e5ebf4;
+  border-radius: 20px;
+  padding: 36px 28px;
+  text-align: center;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.10);
+}
+
+.auth-logo {
+  margin: 0 auto 18px;
+}
+
+.auth-card h1 {
+  margin: 4px 0 10px;
+}
+
+.auth-card > p:not(.eyebrow) {
+  color: #64748b;
+  margin: 0 0 24px;
+}
+
+.google-button {
+  min-height: 44px;
+  display: flex;
+  justify-content: center;
+}
+
+.auth-error {
+  margin: 18px 0 0 !important;
+  color: #b91c1c !important;
+  font-size: 0.9rem;
+}
+
+.account-button {
+  margin-top: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 8px;
+  background: transparent;
+  color: #e2e8f0;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+
+.account-button:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
 @media (max-width: 980px) {
   .app-shell {
     grid-template-columns: 1fr;

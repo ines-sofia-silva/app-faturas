@@ -1,0 +1,9 @@
+{
+  "name": "Faturas+",
+  "short_name": "Faturas+",
+  "lang": "pt-PT",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f7fb",
+  "theme_color": "#2563eb"
+}

@@ -4,6 +4,7 @@ import * as pdfjsLib from 'pdfjs-dist'
 
 import { findDuplicateInvoice } from './lib/invoiceDuplicates'
 import { parseInvoiceQr } from './lib/invoiceQr'
+import { useGoogleAuth } from './lib/googleAuth'
 import './App.css'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString()
@@ -123,6 +124,8 @@ const buildSummaryCards = (invoices: Invoice[]) => {
 }
 
 function App() {
+  const { user, error: authError, signIn, signOut } = useGoogleAuth()
+
   const [invoices, setInvoices] = useState<Invoice[]>(initialInvoices)
   const [formState, setFormState] = useState<InvoiceFormState>(defaultFormState)
   const [duplicateWarning, setDuplicateWarning] = useState('')
@@ -140,6 +143,7 @@ function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const cameraControlsRef = useRef<{ stop: () => void } | null>(null)
+  const googleButtonRef = useRef<HTMLDivElement | null>(null)
 
   const summaryCards = useMemo(() => buildSummaryCards(invoices), [invoices])
   const selectedInvoice = useMemo(
@@ -395,10 +399,58 @@ function App() {
   }
 
   useEffect(() => {
-    return () => {
-      stopCameraScanner()
+    if (user) return
+
+    let intervalId: number | undefined
+
+    const renderButton = () => {
+      if (window.google?.accounts?.id && googleButtonRef.current) {
+        signIn(googleButtonRef.current, true)
+        if (intervalId !== undefined) window.clearInterval(intervalId)
+      }
     }
-  }, [])
+
+    let script = document.querySelector<HTMLScriptElement>('script[data-google-identity]')
+
+    if (!script) {
+      script = document.createElement('script')
+      script.src = 'https://accounts.google.com/gsi/client'
+      script.async = true
+      script.defer = true
+      script.dataset.googleIdentity = 'true'
+      document.head.appendChild(script)
+    }
+
+    script.addEventListener('load', renderButton, { once: true })
+    intervalId = window.setInterval(renderButton, 250)
+    renderButton()
+
+    return () => {
+      script?.removeEventListener('load', renderButton)
+      if (intervalId !== undefined) window.clearInterval(intervalId)
+    }
+  }, [signIn, user])
+
+  useEffect(() => {
+    if (googleButtonRef.current && !user) {
+      signIn(googleButtonRef.current)
+    }
+  }, [signIn, user])
+
+  if (!user) {
+    return (
+      <main className="auth-page">
+        <section className="auth-card" aria-labelledby="auth-title">
+          <div className="brand-mark auth-logo">F</div>
+          <p className="eyebrow">Gestão de faturação</p>
+          <h1 id="auth-title">Faturas+</h1>
+          <p>Inicia sessão para aceder às faturas da tua conta Google.</p>
+          <div ref={googleButtonRef} className="google-button" />
+          {authError && <p className="auth-error" role="alert">{authError}</p>}
+        </section>
+      </main>
+    )
+  }
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -561,6 +613,13 @@ function App() {
           <button type="button" className="nav-item">Pagamentos</button>
           <button type="button" className="nav-item">Relatórios</button>
         </nav>
+
+        <div className="sidebar-card">
+          <p className="card-label">Conta Google</p>
+          <strong>{user.name}</strong>
+          <span>{user.email}</span>
+          <button type="button" className="account-button" onClick={signOut}>Terminar sessão</button>
+        </div>
 
         <div className="sidebar-card">
           <p className="card-label">Status</p>
