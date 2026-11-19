@@ -1,10 +1,28 @@
 import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { BrowserQRCodeReader } from '@zxing/browser'
 import * as pdfjsLib from 'pdfjs-dist'
+import * as XLSX from 'xlsx'
 
 import { findDuplicateInvoice } from './lib/invoiceDuplicates'
-import { parseInvoiceQr } from './lib/invoiceQr'
+import { parseInvoiceQr, type InvoiceQrFields } from './lib/invoiceQr'
 import { useGoogleAuth } from './lib/googleAuth'
+import {
+  appendInvoiceRow,
+  clearGoogleAccessToken,
+  downloadDriveFile,
+  ensureInvoiceFolder,
+  listExcelFilesInDrive,
+  loadInvoiceRows,
+  loadWorkspaceConfig,
+  readDriveSpreadsheet,
+  saveInvoiceRows,
+  setupGoogleWorkspace,
+  updateDriveFile,
+  updateDriveSpreadsheet,
+  uploadFileToDrive,
+  uploadWorkbookToDrive,
+  type DriveExcelFile,
+} from './lib/googleWorkspace'
 import './App.css'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString()
@@ -18,26 +36,33 @@ type Invoice = {
   date: string
   status: InvoiceStatus
   amount: number
+  fileName?: string
+  fileLink?: string
+  proofLink?: string
+  nif?: string
+  documentType?: string
+  atcud?: string
+  base?: string
+  iva?: string
+  paidDate?: string
+  sheetValues?: unknown[]
+}
+
+type DriveWorkbookState = {
+  fileId: string
+  fileName: string
+  sourceType: 'xlsx' | 'google-sheet'
+  workbook?: XLSX.WorkBook
+  sheetName: string
+  headers: unknown[]
+  prefixRows: unknown[][]
+  columnIndexes: Record<string, number>
 }
 
 type Activity = {
   id: string
   message: string
   timestamp: string
-}
-
-type InvoiceFormState = {
-  ref: string
-  supplier: string
-  date: string
-  status: InvoiceStatus
-  amount: string
-  nif: string
-  documentType: string
-  documentNumber: string
-  atcud: string
-  base: string
-  iva: string
 }
 
 const initialInvoices: Invoice[] = [
@@ -52,20 +77,6 @@ const initialActivities: Activity[] = [
   { id: 'act-2', message: 'Nova fatura FT-2025-0140 sincronizada', timestamp: 'Ontem, 17:10' },
   { id: 'act-3', message: 'Duplicado detectado em MobiForm', timestamp: 'Ontem, 12:45' },
 ]
-
-const defaultFormState: InvoiceFormState = {
-  ref: '',
-  supplier: '',
-  date: new Date().toISOString().slice(0, 10),
-  status: 'Pendente',
-  amount: '',
-  nif: '',
-  documentType: '',
-  documentNumber: '',
-  atcud: '',
-  base: '',
-  iva: '',
-}
 
 const statusOptions: InvoiceStatus[] = ['Pendente', 'Paga', 'Em revisão', 'Duplicada']
 const allStatusFilters = ['Todas', ...statusOptions] as const
@@ -90,6 +101,121 @@ const formatDate = (value: string) =>
 
 const getStatusClassName = (status: InvoiceStatus) =>
   status.toLowerCase().replace(/\s+/g, '-')
+
+const normalizeColumnName = (value: unknown) =>
+  String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[ºª]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+
+const findExcelColumnIndexes = (headers: unknown[]) => {
+  const aliases: Record<string, string[]> = {
+    fileName: ['nome', 'nomedoficheiro', 'nomeficheiro', 'arquivo'],
+    fileLink: ['ficheiro', 'linkdafatura', 'link'],
+    date: ['data'],
+    amount: ['valore', 'valor', 'total'],
+    paid: ['pagosimnao', 'pago', 'status', 'estado'],
+    paidDate: ['datadepagamento'],
+    proofLink: ['comprovativo'],
+    nif: ['nifemitente', 'nif'],
+    supplier: ['fornecedor'],
+    documentType: ['tipodedocumento', 'tipodocumento'],
+    ref: ['ndodocumento', 'ndocumento', 'numerododocumento', 'numerodocumento', 'referencia', 'nome'],
+    atcud: ['atcud'],
+    base: ['base'],
+    iva: ['iva'],
+    createdBy: ['criadopor'],
+    paidBy: ['pagopor'],
+    qr: ['qroriginal'],
+    origin: ['origem'],
+    createdAt: ['datadecriacao'],
+    hidden: ['oculto'],
+  }
+  const normalizedHeaders = headers.map(normalizeColumnName)
+  const indexes: Record<string, number> = {}
+
+  for (const [field, names] of Object.entries(aliases)) {
+    const index = normalizedHeaders.findIndex((header) => names.includes(header))
+    if (index >= 0) indexes[field] = index
+  }
+
+  if (indexes.ref === undefined && indexes.fileName !== undefined) indexes.ref = indexes.fileName
+  return indexes
+}
+
+const excelDateToInput = (value: unknown) => {
+  if (typeof value === 'number') {
+    const parsed = XLSX.SSF.parse_date_code(value)
+    if (parsed) return `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`
+  }
+
+  const text = String(value ?? '').trim()
+  const localDate = text.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/)
+  if (localDate) return `${localDate[3]}-${localDate[2].padStart(2, '0')}-${localDate[1].padStart(2, '0')}`
+  return text.slice(0, 10)
+}
+
+const buildDriveWorkbookRows = (
+  invoices: Invoice[],
+  target: DriveWorkbookState,
+  userName: string,
+) => invoices.map((invoice) => {
+  const row = [...(invoice.sheetValues ?? Array(target.headers.length).fill(''))]
+  const setValue = (column: string, value: unknown) => {
+    const columnIndex = target.columnIndexes[column]
+    if (columnIndex !== undefined) row[columnIndex] = value
+  }
+
+  setValue('fileName', invoice.fileName || invoice.ref)
+  setValue('fileLink', invoice.fileLink ?? '')
+  setValue('date', invoice.date)
+  setValue('amount', invoice.amount)
+  const paidHeader = normalizeColumnName(target.headers[target.columnIndexes.paid])
+  setValue(
+    'paid',
+    paidHeader === 'status' || paidHeader === 'estado'
+      ? invoice.status
+      : invoice.status === 'Paga' ? 'Sim' : 'Não',
+  )
+  setValue('paidDate', invoice.status === 'Paga' ? invoice.paidDate || new Date().toISOString().slice(0, 10) : '')
+  setValue('proofLink', invoice.proofLink ?? '')
+  setValue('nif', invoice.nif ?? '')
+  setValue('supplier', invoice.supplier)
+  setValue('documentType', invoice.documentType ?? '')
+  setValue('ref', invoice.ref)
+  setValue('atcud', invoice.atcud ?? '')
+  setValue('base', invoice.base ?? '')
+  setValue('iva', invoice.iva ?? '')
+  setValue('createdBy', userName)
+  setValue('paidBy', invoice.status === 'Paga' ? userName : '')
+  setValue('origin', invoice.fileLink ? 'upload' : 'manual')
+  return row
+})
+
+const persistDriveWorkbookRows = async (
+  target: DriveWorkbookState,
+  invoices: Invoice[],
+  userName: string,
+) => {
+  const rows = buildDriveWorkbookRows(invoices, target, userName)
+  const allRows = [...target.prefixRows, target.headers, ...rows]
+
+  if (target.sourceType === 'google-sheet') {
+    await updateDriveSpreadsheet(target.fileId, target.sheetName, allRows)
+    return
+  }
+
+  if (!target.workbook) throw new Error('O Excel importado não está disponível para atualização.')
+  const worksheet = XLSX.utils.aoa_to_sheet(allRows)
+  target.workbook.Sheets[target.sheetName] = worksheet
+  const workbookBytes = XLSX.write(target.workbook, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer
+  await updateDriveFile(
+    target.fileId,
+    new Blob([workbookBytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+  )
+}
 
 const buildSummaryCards = (invoices: Invoice[]) => {
   const totalAmount = invoices.reduce((total, invoice) => total + invoice.amount, 0)
@@ -127,27 +253,41 @@ function App() {
   const { user, error: authError, signIn, signOut } = useGoogleAuth()
 
   const [invoices, setInvoices] = useState<Invoice[]>(initialInvoices)
-  const [formState, setFormState] = useState<InvoiceFormState>(defaultFormState)
   const [duplicateWarning, setDuplicateWarning] = useState('')
   const [qrValidation, setQrValidation] = useState<{ errors: string[]; warnings: string[] }>({ errors: [], warnings: [] })
-  const [isScannerOpen, setIsScannerOpen] = useState(false)
-  const [showManualEntry, setShowManualEntry] = useState(false)
-  const [cameraError, setCameraError] = useState('')
+  const [fileReadError, setFileReadError] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('Todas')
   const [sortKey, setSortKey] = useState<SortKey>('date')
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc')
-  const [selectedInvoiceId, setSelectedInvoiceId] = useState<string>(initialInvoices[0]?.id ?? '')
+  const [selectedInvoiceId, setSelectedInvoiceId] = useState<string>('')
   const [activities, setActivities] = useState<Activity[]>(initialActivities)
+  const [workspaceError, setWorkspaceError] = useState('')
+  const [workspaceSuccess, setWorkspaceSuccess] = useState('')
+  const [lastUploadedDriveFile, setLastUploadedDriveFile] = useState<{ name: string; url: string } | null>(null)
+  const [workspaceReady, setWorkspaceReady] = useState(() => Boolean(loadWorkspaceConfig()))
+  const [workspaceLoading, setWorkspaceLoading] = useState(false)
+  const [driveExcelFiles, setDriveExcelFiles] = useState<DriveExcelFile[]>([])
+  const [selectedExcelFileId, setSelectedExcelFileId] = useState('')
+  const [loadingExcelFiles, setLoadingExcelFiles] = useState(false)
+  const [importingExcel, setImportingExcel] = useState(false)
+  const [driveWorkbook, setDriveWorkbook] = useState<DriveWorkbookState | null>(null)
+  const [invoiceFiles, setInvoiceFiles] = useState<File[]>([])
+  const [savingToGoogle, setSavingToGoogle] = useState(false)
+  const [savingTable, setSavingTable] = useState(false)
   const formRef = useRef<HTMLFormElement | null>(null)
-  const videoRef = useRef<HTMLVideoElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
-  const cameraControlsRef = useRef<{ stop: () => void } | null>(null)
+  const proofInputRef = useRef<HTMLInputElement | null>(null)
   const googleButtonRef = useRef<HTMLDivElement | null>(null)
+
+  const handleSignOut = () => {
+    clearGoogleAccessToken()
+    signOut()
+  }
 
   const summaryCards = useMemo(() => buildSummaryCards(invoices), [invoices])
   const selectedInvoice = useMemo(
-    () => invoices.find((invoice) => invoice.id === selectedInvoiceId) ?? invoices[0] ?? null,
+    () => invoices.find((invoice) => invoice.id === selectedInvoiceId) ?? null,
     [invoices, selectedInvoiceId],
   )
   const visibleInvoices = useMemo(() => {
@@ -192,105 +332,7 @@ function App() {
     () => invoices.filter((invoice) => invoice.status !== 'Paga').slice(0, 3),
     [invoices],
   )
-  const supplierSuggestions = useMemo(() => {
-    const uniqueSuppliers = [...new Set(invoices.map((invoice) => invoice.supplier))]
-    const typedValue = formState.supplier.trim().toLowerCase()
-
-    if (!typedValue) {
-      return uniqueSuppliers.slice(0, 5)
-    }
-
-    return uniqueSuppliers.filter((supplier) => supplier.toLowerCase().includes(typedValue)).slice(0, 5)
-  }, [formState.supplier, invoices])
-
-  const handleFieldChange = (event: ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
-    const { name, value } = event.target
-
-    setFormState((current) => ({
-      ...current,
-      [name]: value,
-    }))
-
-    if (duplicateWarning) {
-      setDuplicateWarning('')
-    }
-  }
-
-  const applyQrText = (nextQrText: string) => {
-    const result = parseInvoiceQr(nextQrText)
-
-    setQrValidation({ errors: result.errors, warnings: result.warnings })
-
-    const hasAnyParsedValue = Boolean(
-      result.fields.date ||
-      result.fields.amount !== undefined ||
-      result.fields.nif ||
-      result.fields.documentType ||
-      result.fields.documentNumber,
-    )
-
-    if (!hasAnyParsedValue) {
-      return
-    }
-
-    const amount = result.fields.amount ?? (Number(formState.amount) || 0)
-    const date = result.fields.date || formState.date
-    const ref = result.fields.documentNumber || formState.documentNumber || formState.ref || 'Sem referência'
-    const supplier = formState.supplier.trim() || 'Fornecedor a confirmar'
-
-    setInvoices((current) => {
-      const duplicateMatch = findDuplicateInvoice(current, { ref, supplier, date, amount })
-      const nextStatus: InvoiceStatus = duplicateMatch ? 'Duplicada' : 'Pendente'
-
-      const newInvoice: Invoice = {
-        id: globalThis.crypto?.randomUUID?.() ?? `INV-${Date.now()}`,
-        ref,
-        supplier,
-        date,
-        status: nextStatus,
-        amount,
-      }
-
-      if (duplicateMatch) {
-        setDuplicateWarning(
-          `Fatura duplicada: já existe uma referência ou registo com o mesmo fornecedor, data e valor.`,
-        )
-      }
-
-      setSelectedInvoiceId(newInvoice.id)
-      setActivities((activitiesCurrent) => [
-        {
-          id: `act-${Date.now()}`,
-          message: `Nova fatura lida por QR: ${ref}`,
-          timestamp: 'Agora',
-        },
-        ...activitiesCurrent,
-      ])
-
-      return [newInvoice, ...current]
-    })
-
-    setFormState((current) => ({
-      ...current,
-      date: result.fields.date || current.date,
-      amount: result.fields.amount !== undefined ? String(result.fields.amount) : current.amount,
-      nif: result.fields.nif || current.nif,
-      documentType: result.fields.documentType || current.documentType,
-      documentNumber: result.fields.documentNumber || current.documentNumber,
-      atcud: result.fields.atcud || current.atcud,
-      base: result.fields.base !== undefined ? String(result.fields.base) : current.base,
-      iva: result.fields.iva !== undefined ? String(result.fields.iva) : current.iva,
-      ref: result.fields.documentNumber || current.ref,
-    }))
-  }
-
-  const stopCameraScanner = () => {
-    cameraControlsRef.current?.stop()
-    cameraControlsRef.current = null
-    setIsScannerOpen(false)
-  }
-
-  const decodeQrFromPdf = async (file: File) => {
+  const decodeQrFromPdf = async (file: File): Promise<string> => {
     const reader = new BrowserQRCodeReader()
     const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise
 
@@ -312,8 +354,7 @@ function App() {
       try {
         const result = await reader.decodeFromCanvas(canvas)
         if (result) {
-          applyQrText(result.getText())
-          return
+          return result.getText()
         }
       } catch {
         // continue scanning remaining PDF pages
@@ -323,78 +364,14 @@ function App() {
     throw new Error('Nenhum QR válido encontrado no PDF.')
   }
 
-  const handleCameraScan = async () => {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Este navegador não suporta a câmara. Usa uma imagem ou PDF em vez disso.')
-      return
-    }
-
-    setCameraError('')
-
-    try {
-      const reader = new BrowserQRCodeReader()
-      const videoElement = videoRef.current
-
-      if (!videoElement) {
-        return
-      }
-
-      let deviceId: string | undefined
-
-      try {
-        const devices = await (reader as any).listVideoInputDevices?.() ?? (reader as any).getVideoInputDevices?.()
-        deviceId = devices?.[0]?.deviceId ?? undefined
-      } catch {
-        deviceId = undefined
-      }
-
-      setIsScannerOpen(true)
-
-      const controls = await reader.decodeFromVideoDevice(deviceId, videoElement, (result) => {
-        if (!result) {
-          return
-        }
-
-        const text = result.getText()
-        stopCameraScanner()
-        applyQrText(text)
-      })
-
-      cameraControlsRef.current = controls
-    } catch (error) {
-      console.error(error)
-      stopCameraScanner()
-      setCameraError('Não foi possível abrir a câmara no momento. Verifica as permissões do browser ou usa uma imagem/PDF.')
-    }
-  }
-
   const handleImageUpload = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? [])
+    if (!files.length) return
 
-    if (!files.length) {
-      return
-    }
-
-    try {
-      const reader = new BrowserQRCodeReader()
-
-      for (const file of files) {
-        const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
-
-        if (isPdf) {
-          await decodeQrFromPdf(file)
-        } else {
-          const result = await reader.decodeFromImageUrl(URL.createObjectURL(file))
-          applyQrText(result.getText())
-        }
-      }
-
-      setCameraError('')
-    } catch (error) {
-      console.error(error)
-      setCameraError('Não foi possível ler o QR de um ou mais ficheiros. Tenta outra imagem ou PDF.')
-    }
-
+    setInvoiceFiles(files)
+    setDuplicateWarning('')
+    setQrValidation({ errors: [], warnings: [] })
+    setFileReadError('')
     event.target.value = ''
   }
 
@@ -437,6 +414,50 @@ function App() {
     }
   }, [signIn, user])
 
+  useEffect(() => {
+    const workspace = loadWorkspaceConfig()
+    if (!user || !workspace) return
+
+    loadInvoiceRows(workspace.spreadsheetId)
+      .then((rows) => {
+        if (!rows.length) {
+          setInvoices([])
+          return
+        }
+
+        const loadedInvoices = rows.map((row, index) => {
+          const statusValue = String(row[4] ?? '').trim()
+          const status: InvoiceStatus = statusOptions.includes(statusValue as InvoiceStatus)
+            ? statusValue as InvoiceStatus
+            : statusValue.toLowerCase() === 'sim' ? 'Paga' : 'Pendente'
+
+          return {
+            id: `sheet-${index}-${String(row[10] ?? row[0] ?? index)}`,
+            ref: String(row[10] ?? row[0] ?? '').trim(),
+            supplier: String(row[8] ?? '').trim(),
+            date: excelDateToInput(row[2]),
+            status,
+            amount: Number(row[3]) || 0,
+            fileName: String(row[0] ?? ''),
+            fileLink: String(row[1] ?? ''),
+            paidDate: String(row[5] ?? ''),
+            proofLink: String(row[6] ?? ''),
+            nif: String(row[7] ?? ''),
+            documentType: String(row[9] ?? ''),
+            atcud: String(row[11] ?? ''),
+            base: String(row[12] ?? ''),
+            iva: String(row[13] ?? ''),
+            sheetValues: [...row],
+          }
+        }).filter((invoice) => invoice.ref || invoice.supplier)
+
+        setInvoices(loadedInvoices)
+      })
+      .catch((error) => {
+        setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível carregar a folha Google.')
+      })
+  }, [user])
+
   if (!user) {
     return (
       <main className="auth-page">
@@ -452,45 +473,174 @@ function App() {
     )
   }
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
 
-    const trimmedRef = formState.ref.trim()
-    const trimmedSupplier = formState.supplier.trim()
-    const amount = Number(formState.amount)
-
-    if (!trimmedRef || !trimmedSupplier || !formState.date || Number.isNaN(amount) || amount <= 0) {
+    if (!invoiceFiles.length) {
+      setWorkspaceError('Seleciona pelo menos um ficheiro de fatura antes de enviar.')
       return
     }
 
-    const duplicateMatch = findDuplicateInvoice(invoices, {
-      ref: trimmedRef,
-      supplier: trimmedSupplier,
-      date: formState.date,
-      amount,
-    })
+    setSavingToGoogle(true)
+    setWorkspaceError('')
+    setWorkspaceSuccess('')
 
-    const nextStatus: InvoiceStatus = duplicateMatch ? 'Duplicada' : formState.status
+    let nextInvoices = [...invoices]
+    const savedInvoices: Invoice[] = []
+    const uploadedDriveFiles: { name: string; url: string }[] = []
+    const duplicateFiles: string[] = []
+    const qrErrors: string[] = []
+    const qrWarnings: string[] = []
+    const unreadableFiles: string[] = []
 
-    if (duplicateMatch) {
-      setDuplicateWarning(
-        `Fatura duplicada: já existe uma referência ou registo com o mesmo fornecedor, data e valor.`,
+    try {
+      const workspace = loadWorkspaceConfig()
+      if (!workspace && !driveWorkbook) {
+        throw new Error('Importa uma folha Excel do Drive ou configura o Google Workspace antes de guardar.')
+      }
+
+      const invoiceFolderId = await ensureInvoiceFolder(workspace)
+
+      for (const file of invoiceFiles) {
+        let fields: InvoiceQrFields = { raw: {} }
+
+        try {
+          const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+          let qrText: string
+
+          if (isPdf) {
+            qrText = await decodeQrFromPdf(file)
+          } else {
+            const imageUrl = URL.createObjectURL(file)
+            try {
+              const result = await new BrowserQRCodeReader().decodeFromImageUrl(imageUrl)
+              qrText = result.getText()
+            } finally {
+              URL.revokeObjectURL(imageUrl)
+            }
+          }
+
+          const qrResult = parseInvoiceQr(qrText)
+          fields = qrResult.fields
+          qrErrors.push(...qrResult.errors.map((message) => `${file.name}: ${message}`))
+          qrWarnings.push(...qrResult.warnings.map((message) => `${file.name}: ${message}`))
+        } catch (error) {
+          console.error(`Não foi possível ler o QR de ${file.name}:`, error)
+          unreadableFiles.push(file.name)
+        }
+
+        const fileReference = file.name.replace(/\.[^.]+$/, '').trim()
+        const ref = fields.documentNumber?.trim() || fileReference || 'Fatura sem referência'
+        const supplier = 'Por identificar'
+        const date = fields.date || new Date().toISOString().slice(0, 10)
+        const amount = fields.amount ?? 0
+        const duplicateMatch = findDuplicateInvoice(nextInvoices, { ref, supplier, date, amount })
+        if (duplicateMatch) duplicateFiles.push(file.name)
+
+        const fileName = file.name
+        const uploaded = await uploadFileToDrive(
+          file,
+          fileName,
+          invoiceFolderId,
+          file.type || 'application/octet-stream',
+        )
+        const savedInvoice: Invoice = {
+          id: globalThis.crypto?.randomUUID?.() ?? `INV-${Date.now()}`,
+          ref,
+          supplier,
+          date,
+          status: duplicateMatch ? 'Duplicada' : 'Pendente',
+          amount,
+          fileName,
+          fileLink: uploaded.webViewLink,
+          nif: fields.nif,
+          documentType: fields.documentType,
+          atcud: fields.atcud,
+          base: fields.base === undefined ? '' : String(fields.base),
+          iva: fields.iva === undefined ? '' : String(fields.iva),
+        }
+        const candidateInvoices = [savedInvoice, ...nextInvoices]
+
+        if (driveWorkbook) {
+          await persistDriveWorkbookRows(driveWorkbook, candidateInvoices, user.name)
+        } else if (workspace) {
+          await appendInvoiceRow(workspace.spreadsheetId, [
+            fileName,
+            uploaded.webViewLink,
+            date,
+            amount,
+            'Não',
+            '',
+            '',
+            fields.nif ?? '',
+            supplier,
+            fields.documentType ?? '',
+            ref,
+            fields.atcud ?? '',
+            fields.base ?? '',
+            fields.iva ?? '',
+            user.name,
+            '',
+            '',
+            'upload',
+            new Date().toISOString(),
+            'Não',
+          ])
+        }
+
+        nextInvoices = candidateInvoices
+        savedInvoices.push(savedInvoice)
+        uploadedDriveFiles.push({
+          name: uploaded.name,
+          url: uploaded.webViewLink || `https://drive.google.com/open?id=${uploaded.id}`,
+        })
+      }
+
+      setInvoices(nextInvoices)
+      setInvoiceFiles([])
+      setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
+      setActivities((current) => [
+        ...savedInvoices.map((invoice, index) => ({
+          id: `act-${Date.now()}-${index}`,
+          message: `Fatura ${invoice.ref} guardada no Drive e na tabela`,
+          timestamp: 'Agora',
+        })),
+        ...current,
+      ])
+      setWorkspaceSuccess(`${savedInvoices.length} ficheiro(s) guardado(s) em Faturas/Faturas.`)
+    } catch (error) {
+      console.error('Erro ao guardar no Google:', error)
+      setInvoices(nextInvoices)
+      setInvoiceFiles(invoiceFiles.slice(savedInvoices.length))
+      if (savedInvoices.length) {
+        setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
+        setActivities((current) => [
+          ...savedInvoices.map((invoice, index) => ({
+            id: `act-${Date.now()}-${index}`,
+            message: `Fatura ${invoice.ref} guardada no Drive e na tabela`,
+            timestamp: 'Agora',
+          })),
+          ...current,
+        ])
+      }
+      const errorMessage = error instanceof Error ? error.message : 'Não foi possível guardar os ficheiros no Google.'
+      setWorkspaceError(savedInvoices.length
+        ? `${savedInvoices.length} de ${invoiceFiles.length} ficheiro(s) foram guardados antes do erro. ${errorMessage}`
+        : errorMessage)
+    } finally {
+      setQrValidation({ errors: qrErrors, warnings: qrWarnings })
+      setFileReadError(
+        unreadableFiles.length
+          ? `Não foi possível ler QR nestes ficheiros; foram enviados sem dados automáticos: ${unreadableFiles.join(', ')}`
+          : '',
       )
-    } else {
-      setDuplicateWarning('')
+      if (duplicateFiles.length) {
+        setDuplicateWarning(`Faturas duplicadas: ${duplicateFiles.join(', ')}`)
+      } else {
+        setDuplicateWarning('')
+      }
+      setSavingToGoogle(false)
     }
-
-    const newInvoice: Invoice = {
-      id: globalThis.crypto?.randomUUID?.() ?? `INV-${Date.now()}`,
-      ref: trimmedRef,
-      supplier: trimmedSupplier,
-      date: formState.date,
-      status: nextStatus,
-      amount,
-    }
-
-    setInvoices((current) => [newInvoice, ...current])
-    setFormState(defaultFormState)
   }
 
   const handleStatusChange = (id: string, nextStatus: InvoiceStatus) => {
@@ -581,18 +731,275 @@ function App() {
     })
   }
 
-  const handleExport = () => {
-    const payload = JSON.stringify(invoices, null, 2)
-    const blob = new Blob([payload], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
+  const handleExport = async () => {
+    const rows = visibleInvoices.map((invoice) => ({
+      Nome: invoice.ref,
+      Ficheiro: '',
+      Data: invoice.date,
+      'Valor (€)': invoice.amount,
+      'Pago (Sim/Não)': invoice.status === 'Paga' ? 'Sim' : 'Não',
+      'Data de pagamento': '',
+      Comprovativo: '',
+      'NIF emitente': '',
+      Fornecedor: invoice.supplier,
+      'Tipo de documento': '',
+      'N.º do documento': invoice.ref,
+      ATCUD: '',
+      Base: '',
+      IVA: '',
+      'Criado por': user.name,
+      'Pago por': '',
+      'QR original': '',
+      Origem: invoice.fileLink ? 'upload' : 'manual',
+      'Data de criação': new Date().toISOString(),
+    }))
 
-    link.href = url
-    link.download = 'faturas.json'
+    const worksheet = XLSX.utils.json_to_sheet(rows)
+    worksheet['!cols'] = Object.keys(rows[0] ?? {}).map((key) => ({ wch: Math.max(key.length + 2, 16) }))
+    worksheet['!autofilter'] = { ref: `A1:S${Math.max(rows.length + 1, 1)}` }
+
+    const workbook = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Faturas')
+    const workbookBytes = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer
+    const fileName = `Faturas-${new Date().toISOString().slice(0, 10)}.xlsx`
+
+    const workbookBlob = new Blob([workbookBytes], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    })
+    const downloadUrl = URL.createObjectURL(workbookBlob)
+    const link = document.createElement('a')
+    link.href = downloadUrl
+    link.download = fileName
     document.body.appendChild(link)
     link.click()
     link.remove()
-    URL.revokeObjectURL(url)
+    URL.revokeObjectURL(downloadUrl)
+
+    try {
+      const workspace = loadWorkspaceConfig()
+      if (workspace) {
+        await uploadWorkbookToDrive(workbookBytes, fileName, workspace.exportFolderId)
+      }
+    } catch (error) {
+      console.error('Erro ao guardar Excel no Drive:', error)
+      setWorkspaceError('O Excel foi descarregado, mas não foi enviado para Exportações no Drive.')
+    }
+  }
+
+  const handleSetupWorkspace = async () => {
+    setWorkspaceLoading(true)
+    setWorkspaceError('')
+
+    try {
+      await setupGoogleWorkspace()
+      setWorkspaceReady(true)
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível configurar o Google Drive e Sheets.')
+    } finally {
+      setWorkspaceLoading(false)
+    }
+  }
+
+  const handleProofUpload = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    if (!file || !selectedInvoice) return
+
+    try {
+      const workspace = loadWorkspaceConfig()
+      if (!workspace) throw new Error('Configura primeiro a estrutura Google.')
+
+      const safeInvoiceName = selectedInvoice.ref.replace(/[^a-zA-Z0-9_-]/g, '-')
+      const extension = file.name.includes('.') ? `.${file.name.split('.').pop()}` : ''
+      const fileName = `Comprovativo-${safeInvoiceName}-${Date.now()}${extension}`
+
+      const uploaded = await uploadFileToDrive(
+        file,
+        fileName,
+        workspace.proofFolderId,
+        file.type || 'application/octet-stream',
+      )
+
+      setInvoices((current) => current.map((invoice) =>
+        invoice.id === selectedInvoice.id ? { ...invoice, proofLink: uploaded.webViewLink } : invoice,
+      ))
+
+      setActivities((current) => [
+        {
+          id: `act-${Date.now()}`,
+          message: `Comprovativo enviado para a fatura ${selectedInvoice.ref}`,
+          timestamp: 'Agora',
+        },
+        ...current,
+      ])
+      setWorkspaceError('')
+      setWorkspaceSuccess(`Comprovativo da fatura ${selectedInvoice.ref} enviado para o Drive.`)
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível enviar o comprovativo.')
+    } finally {
+      event.target.value = ''
+    }
+  }
+
+  const handleBrowseExcelFiles = async () => {
+    setLoadingExcelFiles(true)
+    setWorkspaceError('')
+    setWorkspaceSuccess('')
+
+    try {
+      const files = await listExcelFilesInDrive()
+      setDriveExcelFiles(files)
+      setSelectedExcelFileId(files[0]?.id ?? '')
+      if (files.length === 0) {
+        setWorkspaceError('Não encontrei ficheiros Excel ou folhas Google acessíveis nesta conta Google.')
+      }
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível procurar ficheiros Excel no Drive.')
+    } finally {
+      setLoadingExcelFiles(false)
+    }
+  }
+
+  const handleImportExcel = async () => {
+    const selectedFile = driveExcelFiles.find((file) => file.id === selectedExcelFileId)
+    if (!selectedFile) return
+
+    setImportingExcel(true)
+    setWorkspaceError('')
+    setWorkspaceSuccess('')
+
+    try {
+      const sourceType = selectedFile.mimeType === 'application/vnd.google-apps.spreadsheet' ? 'google-sheet' : 'xlsx'
+      let workbook: XLSX.WorkBook | undefined
+      let sheetName: string
+      let rows: unknown[][]
+
+      if (sourceType === 'google-sheet') {
+        const sheetData = await readDriveSpreadsheet(selectedFile.id)
+        sheetName = sheetData.sheetName
+        rows = sheetData.values
+      } else {
+        const bytes = await downloadDriveFile(selectedFile.id)
+        workbook = XLSX.read(bytes, { type: 'array' })
+        sheetName = workbook.SheetNames[0]
+        if (!sheetName) throw new Error('O ficheiro Excel não contém folhas de cálculo.')
+        rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[sheetName], { header: 1, defval: '', raw: true })
+      }
+
+      const headerRowIndex = rows.findIndex((row) => {
+        const headers = row.map(normalizeColumnName)
+        return headers.includes('fornecedor') && headers.some((header) => ['valor', 'valore', 'total'].includes(header))
+      })
+      if (headerRowIndex < 0) throw new Error('Não encontrei a linha de cabeçalhos no Excel.')
+
+      const headers = [...rows[headerRowIndex]]
+      const columnIndexes = findExcelColumnIndexes(headers)
+      if (columnIndexes.supplier === undefined || columnIndexes.date === undefined || columnIndexes.amount === undefined) {
+        throw new Error('O Excel precisa de ter as colunas Fornecedor, Data e Valor.')
+      }
+      if (columnIndexes.fileLink === undefined) {
+        columnIndexes.fileLink = headers.length
+        headers.push('Ficheiro Drive')
+      }
+
+      const importedInvoices = rows.slice(headerRowIndex + 1).map((row, index): Invoice => {
+        const value = (column: string) => row[columnIndexes[column]]
+        const paidValue = String(value('paid') ?? '').trim().toLowerCase()
+        const importedStatus = statusOptions.find((status) => status.toLowerCase() === paidValue)
+        const status = importedStatus ?? (['sim', 'paga', 'pago', 'true', '1'].includes(paidValue) ? 'Paga' : 'Pendente')
+        const ref = String(value('ref') ?? value('fileName') ?? '').trim()
+
+        return {
+          id: `excel-${index}-${globalThis.crypto?.randomUUID?.() ?? Date.now()}`,
+          ref,
+          supplier: String(value('supplier') ?? '').trim(),
+          date: excelDateToInput(value('date')),
+          status,
+          amount: Number(value('amount')) || 0,
+          fileName: String(value('fileName') ?? ''),
+          fileLink: String(value('fileLink') ?? ''),
+          paidDate: String(value('paidDate') ?? ''),
+          proofLink: String(value('proofLink') ?? ''),
+          nif: String(value('nif') ?? ''),
+          documentType: String(value('documentType') ?? ''),
+          atcud: String(value('atcud') ?? ''),
+          base: String(value('base') ?? ''),
+          iva: String(value('iva') ?? ''),
+          sheetValues: [...row],
+        }
+      }).filter((invoice) => invoice.ref || invoice.supplier)
+
+      setInvoices(importedInvoices)
+      setSelectedInvoiceId('')
+      setDriveWorkbook({
+        fileId: selectedFile.id,
+        fileName: selectedFile.name,
+        sourceType,
+        workbook,
+        sheetName,
+        headers: [...headers],
+        prefixRows: rows.slice(0, headerRowIndex),
+        columnIndexes,
+      })
+      setWorkspaceSuccess(`${importedInvoices.length} entrada(s) importada(s) de ${selectedFile.name}.`)
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível importar o Excel do Drive.')
+    } finally {
+      setImportingExcel(false)
+    }
+  }
+
+  const handleSaveTable = async () => {
+    const workspace = loadWorkspaceConfig()
+    if (!driveWorkbook && !workspace) {
+      setWorkspaceError('Importa um Excel do Drive ou configura primeiro o Google Workspace.')
+      return
+    }
+
+    setSavingTable(true)
+    setWorkspaceError('')
+    setWorkspaceSuccess('')
+
+    try {
+      if (driveWorkbook) {
+        const rows = buildDriveWorkbookRows(invoices, driveWorkbook, user.name)
+        await persistDriveWorkbookRows(driveWorkbook, invoices, user.name)
+        setWorkspaceSuccess(`${rows.length} entrada(s) guardada(s) em ${driveWorkbook.fileName}.`)
+      } else if (workspace) {
+        const rows = invoices.map((invoice) => {
+          const row = [...(invoice.sheetValues ?? Array(20).fill(''))]
+          row[0] = invoice.fileName ?? invoice.ref
+          row[1] = invoice.fileLink ?? ''
+          row[2] = invoice.date
+          row[3] = invoice.amount
+          row[4] = invoice.status === 'Paga' ? 'Sim' : 'Não'
+          row[5] = invoice.status === 'Paga' ? invoice.paidDate ?? '' : ''
+          row[6] = invoice.proofLink ?? ''
+          row[7] = invoice.nif ?? ''
+          row[8] = invoice.supplier
+          row[9] = invoice.documentType ?? ''
+          row[10] = invoice.ref
+          row[11] = invoice.atcud ?? ''
+          row[12] = invoice.base ?? ''
+          row[13] = invoice.iva ?? ''
+          row[14] = user.name
+          row[15] = invoice.status === 'Paga' ? user.name : ''
+          row[17] = invoice.fileLink ? 'upload' : 'manual'
+          return row
+        })
+        await saveInvoiceRows(workspace.spreadsheetId, rows)
+        setWorkspaceSuccess(`${rows.length} fatura(s) guardada(s) na folha Google.`)
+      }
+
+      setActivities((current) => [{
+        id: `act-${Date.now()}`,
+        message: `Tabela sincronizada: ${invoices.length} fatura(s)`,
+        timestamp: 'Agora',
+      }, ...current])
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível guardar toda a tabela.')
+    } finally {
+      setSavingTable(false)
+    }
   }
 
   return (
@@ -618,13 +1025,31 @@ function App() {
           <p className="card-label">Conta Google</p>
           <strong>{user.name}</strong>
           <span>{user.email}</span>
-          <button type="button" className="account-button" onClick={signOut}>Terminar sessão</button>
+          <button type="button" className="account-button" onClick={handleSignOut} disabled={savingToGoogle}>
+            Terminar sessão
+          </button>
         </div>
 
         <div className="sidebar-card">
-          <p className="card-label">Status</p>
-          <strong>Operação normal</strong>
-          <span>Sincronização Google Drive ativa</span>
+          <p className="card-label">Status Google</p>
+          <strong>{workspaceReady ? 'Estrutura configurada' : 'Configuração necessária'}</strong>
+          {user.role === 'admin' && (
+            <button
+              type="button"
+              className="account-button"
+              onClick={handleSetupWorkspace}
+              disabled={workspaceLoading}
+            >
+              {workspaceLoading ? 'A configurar…' : workspaceReady ? 'Verificar novamente' : 'Criar estrutura Google'}
+            </button>
+          )}
+          {workspaceError && <span className="workspace-error">{workspaceError}</span>}
+          {workspaceSuccess && <span className="workspace-success">{workspaceSuccess}</span>}
+          {lastUploadedDriveFile && (
+            <a className="drive-file-link" href={lastUploadedDriveFile.url} target="_blank" rel="noreferrer">
+              Abrir {lastUploadedDriveFile.name} no Drive
+            </a>
+          )}
         </div>
       </aside>
 
@@ -636,6 +1061,12 @@ function App() {
           </div>
 
           <div className="topbar-actions">
+            <button type="button" className="secondary-button" onClick={handleBrowseExcelFiles} disabled={loadingExcelFiles}>
+              {loadingExcelFiles ? 'A procurar…' : 'Procurar Excel'}
+            </button>
+            <button type="button" className="secondary-button" onClick={handleSaveTable} disabled={savingTable}>
+              {savingTable ? 'A guardar tabela…' : 'Guardar tudo'}
+            </button>
             <button type="button" className="secondary-button" onClick={handleExport}>
               Exportar
             </button>
@@ -666,8 +1097,25 @@ function App() {
                 <p className="eyebrow">Últimas entradas</p>
                 <h3>Faturas recentes</h3>
               </div>
-              <button type="button" className="link-button">Ver todas</button>
             </div>
+
+            {driveExcelFiles.length > 0 && (
+              <div className="excel-import-controls">
+                <select
+                  aria-label="Ficheiro Excel do Drive"
+                  value={selectedExcelFileId}
+                  onChange={(event) => setSelectedExcelFileId(event.target.value)}
+                >
+                  {driveExcelFiles.map((file) => (
+                    <option key={file.id} value={file.id}>{file.name}</option>
+                  ))}
+                </select>
+                <button type="button" className="secondary-button small-button" onClick={handleImportExcel} disabled={importingExcel || !selectedExcelFileId}>
+                  {importingExcel ? 'A importar…' : 'Importar Excel'}
+                </button>
+                {driveWorkbook && <span>Em edição: {driveWorkbook.fileName}</span>}
+              </div>
+            )}
 
             <div className="table-toolbar">
               <label className="search-field">
@@ -820,21 +1268,20 @@ function App() {
             <div className="panel-header compact">
               <div>
                 <p className="eyebrow">Ações rápidas</p>
-                <h3>Nova fatura</h3>
+                <h3>Enviar fatura</h3>
               </div>
             </div>
 
             <form ref={formRef} className="invoice-form" onSubmit={handleSubmit}>
               <div className="field-grid">
                 <div className="compact-actions">
-                  <button type="button" className="secondary-button" onClick={handleCameraScan}>
-                    Câmara
-                  </button>
-                  <button type="button" className="secondary-button" onClick={() => fileInputRef.current?.click()}>
-                    Ficheiro
-                  </button>
-                  <button type="button" className="secondary-button" onClick={() => setShowManualEntry((current) => !current)}>
-                    {showManualEntry ? 'Ocultar campos' : 'Inserir campos'}
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={savingToGoogle}
+                  >
+                    Escolher ficheiros
                   </button>
                 </div>
 
@@ -843,156 +1290,54 @@ function App() {
                   type="file"
                   accept="image/*,.pdf"
                   multiple
+                  disabled={savingToGoogle}
                   className="sr-only"
                   onChange={handleImageUpload}
                 />
 
-                {isScannerOpen && (
-                  <div className="scanner-panel">
-                    <video ref={videoRef} className="camera-preview" autoPlay playsInline muted />
-                    <button type="button" className="secondary-button" onClick={stopCameraScanner}>
-                      Fechar câmara
-                    </button>
+                {invoiceFiles.length > 0 && (
+                  <div className="selected-file-name">
+                    <p>
+                      {invoiceFiles.length === 1
+                        ? '1 ficheiro selecionado:'
+                        : `${invoiceFiles.length} ficheiros selecionados:`}
+                    </p>
+                    <ul>
+                      {invoiceFiles.map((file, index) => (
+                        <li key={`${file.name}-${index}`}>{file.name}</li>
+                      ))}
+                    </ul>
                   </div>
                 )}
 
-                {cameraError && <div className="warning-banner">{cameraError}</div>}
+                {fileReadError && <div className="warning-banner warning-alert">{fileReadError}</div>}
+
+                {duplicateWarning && <div className="warning-banner warning-alert">{duplicateWarning}</div>}
 
                 {qrValidation.errors.length > 0 && (
                   <div className="warning-banner">
-                    {qrValidation.errors.map((message) => (
-                      <div key={message}>{message}</div>
+                    {qrValidation.errors.map((message, index) => (
+                      <div key={`${message}-${index}`}>{message}</div>
                     ))}
                   </div>
                 )}
 
                 {qrValidation.warnings.length > 0 && (
                   <div className="warning-banner warning-alert">
-                    {qrValidation.warnings.map((message) => (
-                      <div key={message}>{message}</div>
+                    {qrValidation.warnings.map((message, index) => (
+                      <div key={`${message}-${index}`}>{message}</div>
                     ))}
                   </div>
                 )}
 
-                {showManualEntry && (
-                  <>
-                    <label className="field">
-                      <span>Referência</span>
-                      <input
-                        name="ref"
-                        type="text"
-                        value={formState.ref}
-                        onChange={handleFieldChange}
-                        placeholder="FT-2026-0001"
-                      />
-                    </label>
-
-                    <label className="field">
-                      <span>Fornecedor</span>
-                      <input
-                        name="supplier"
-                        type="text"
-                        value={formState.supplier}
-                        onChange={handleFieldChange}
-                        placeholder="Nome do fornecedor"
-                      />
-                      {supplierSuggestions.length > 0 && (
-                        <div className="supplier-suggestions" aria-label="Fornecedores recentes">
-                          {supplierSuggestions.map((supplier) => (
-                            <button
-                              key={supplier}
-                              type="button"
-                              className="suggestion-chip"
-                              onClick={() => setFormState((current) => ({ ...current, supplier }))}
-                            >
-                              {supplier}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </label>
-
-                    <label className="field">
-                      <span>NIF emitente</span>
-                      <input name="nif" type="text" value={formState.nif} onChange={handleFieldChange} />
-                    </label>
-
-                    <label className="field">
-                      <span>Tipo de documento</span>
-                      <input
-                        name="documentType"
-                        type="text"
-                        value={formState.documentType}
-                        onChange={handleFieldChange}
-                      />
-                    </label>
-
-                    <label className="field">
-                      <span>N.º do documento</span>
-                      <input
-                        name="documentNumber"
-                        type="text"
-                        value={formState.documentNumber}
-                        onChange={handleFieldChange}
-                      />
-                    </label>
-
-                    <label className="field">
-                      <span>ATCUD</span>
-                      <input name="atcud" type="text" value={formState.atcud} onChange={handleFieldChange} />
-                    </label>
-
-                    <label className="field">
-                      <span>Data</span>
-                      <input name="date" type="date" value={formState.date} onChange={handleFieldChange} />
-                    </label>
-
-                    <label className="field">
-                      <span>Base</span>
-                      <input name="base" type="number" step="0.01" value={formState.base} onChange={handleFieldChange} />
-                    </label>
-
-                    <label className="field">
-                      <span>IVA</span>
-                      <input name="iva" type="number" step="0.01" value={formState.iva} onChange={handleFieldChange} />
-                    </label>
-
-                    <label className="field">
-                      <span>Status</span>
-                      <select name="status" value={formState.status} onChange={handleFieldChange}>
-                        {statusOptions.map((status) => (
-                          <option key={status} value={status}>
-                            {status}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-
-                    <label className="field">
-                      <span>Valor</span>
-                      <input
-                        name="amount"
-                        type="number"
-                        min="0.01"
-                        step="0.01"
-                        value={formState.amount}
-                        onChange={handleFieldChange}
-                        placeholder="0.00"
-                      />
-                    </label>
-                  </>
-                )}
+                <p>Seleciona uma imagem ou PDF. Os dados detetados por QR são preenchidos automaticamente.</p>
               </div>
 
-              {duplicateWarning && <div className="warning-banner">{duplicateWarning}</div>}
-
-              {showManualEntry && (
-                <div className="form-actions">
-                  <button type="submit" className="primary-button full-width">
-                    Guardar fatura
-                  </button>
-                </div>
-              )}
+              <div className="form-actions">
+                <button type="submit" className="primary-button full-width" disabled={savingToGoogle || !invoiceFiles.length}>
+                  {savingToGoogle ? 'A enviar ficheiros…' : 'Enviar faturas'}
+                </button>
+              </div>
             </form>
 
             <div className="detail-panel">
@@ -1009,6 +1354,11 @@ function App() {
                     <strong>{selectedInvoice.ref}</strong>
                     <span>{selectedInvoice.supplier}</span>
                   </div>
+                  {selectedInvoice.fileLink && (
+                    <a className="invoice-drive-link" href={selectedInvoice.fileLink} target="_blank" rel="noreferrer">
+                      Abrir ficheiro da fatura no Drive
+                    </a>
+                  )}
 
                   <dl className="detail-list">
                     <div>
@@ -1026,6 +1376,16 @@ function App() {
                   </dl>
 
                   <div className="detail-actions">
+                    <label className="secondary-button small-button proof-upload-button">
+                      Comprovativo
+                      <input
+                        ref={proofInputRef}
+                        type="file"
+                        accept="image/*,.pdf"
+                        className="sr-only"
+                        onChange={handleProofUpload}
+                      />
+                    </label>
                     <button
                       type="button"
                       className="secondary-button small-button"

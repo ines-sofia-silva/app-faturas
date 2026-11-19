@@ -14,6 +14,15 @@ type GoogleCredentialResponse = {
 
 type GoogleAccounts = {
   accounts: {
+    oauth2?: {
+      initTokenClient: (options: {
+        client_id: string
+        scope: string
+        callback: (response: { access_token?: string; expires_in?: string; error?: string }) => void
+      }) => {
+        requestAccessToken: (options?: { prompt?: string }) => void
+      }
+    }
     id: {
       initialize: (options: {
         client_id: string

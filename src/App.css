@@ -534,6 +534,31 @@ td {
   margin-bottom: 18px;
 }
 
+.excel-import-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: -4px 0 16px;
+}
+
+.excel-import-controls select {
+  min-width: min(100%, 260px);
+  max-width: 100%;
+  border: 1px solid #d7e1ee;
+  border-radius: 8px;
+  background: #fff;
+  padding: 9px 10px;
+  color: #0f172a;
+  font: inherit;
+}
+
+.excel-import-controls span {
+  color: #64748b;
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
 .search-field {
   flex: 1 1 220px;
 }
@@ -798,6 +823,31 @@ td {
 
 .account-button:hover {
   background: rgba(255, 255, 255, 0.08);
+}
+
+.account-button:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.workspace-error {
+  color: #fca5a5 !important;
+  font-size: 0.78rem;
+}
+
+.workspace-success {
+  color: #86efac !important;
+  font-size: 0.78rem;
+}
+
+.drive-file-link,
+.invoice-drive-link {
+  display: inline-block;
+  margin-top: 8px;
+  color: #2563eb;
+  font-size: 0.82rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 980px) {
