@@ -77,7 +77,7 @@
 }
 
 .sidebar-card {
-  margin-top: auto;
+  margin-top: 0;
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid rgba(148, 163, 184, 0.2);
   border-radius: 16px;
@@ -102,6 +102,23 @@
 .sidebar-card span {
   color: #c4d2e3;
   font-size: 14px;
+}
+
+.workspace-selector {
+  display: grid;
+  gap: 8px;
+  color: #c4d2e3;
+  font-size: 0.78rem;
+}
+
+.workspace-selector select {
+  width: 100%;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 8px;
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 9px 10px;
+  font: inherit;
 }
 
 .main-panel {
@@ -887,4 +904,48 @@ td {
   table {
     font-size: 0.8rem;
   }
+}
+
+.supplier-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.supplier-modal {
+  width: min(520px, 100%);
+  max-height: min(85vh, 720px);
+  overflow: auto;
+  padding: 24px;
+  border: 1px solid #e5ebf4;
+  border-radius: 16px;
+  background: #fff;
+  color: #0f172a;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.2);
+}
+
+.supplier-modal h2 {
+  margin: 0;
+}
+
+.supplier-modal > p:not(.eyebrow) {
+  color: #64748b;
+  font-size: 0.9rem;
+}
+
+.supplier-modal-fields {
+  display: grid;
+  gap: 14px;
+  margin: 20px 0;
+}
+
+.supplier-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 20px;
 }

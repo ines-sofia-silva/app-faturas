@@ -8,20 +8,26 @@ import { parseInvoiceQr, type InvoiceQrFields } from './lib/invoiceQr'
 import { useGoogleAuth } from './lib/googleAuth'
 import {
   appendInvoiceRow,
+  appendSupplierRows,
   clearGoogleAccessToken,
   downloadDriveFile,
   ensureInvoiceFolder,
+  listGoogleWorkspaceConfigs,
   listExcelFilesInDrive,
   loadInvoiceRows,
+  loadSupplierRows,
   loadWorkspaceConfig,
+  loadWorkspaceConfigs,
   readDriveSpreadsheet,
   saveInvoiceRows,
+  selectWorkspaceConfig,
   setupGoogleWorkspace,
   updateDriveFile,
   updateDriveSpreadsheet,
   uploadFileToDrive,
   uploadWorkbookToDrive,
   type DriveExcelFile,
+  type GoogleWorkspaceConfig,
 } from './lib/googleWorkspace'
 import './App.css'
 
@@ -65,19 +71,6 @@ type Activity = {
   timestamp: string
 }
 
-const initialInvoices: Invoice[] = [
-  { id: 'inv-1', ref: 'FT-2025-0142', supplier: 'Lojas do Vale', date: '2025-06-12', status: 'Pendente', amount: 1280 },
-  { id: 'inv-2', ref: 'FT-2025-0140', supplier: 'NorteTech', date: '2025-06-10', status: 'Paga', amount: 890.5 },
-  { id: 'inv-3', ref: 'FT-2025-0138', supplier: 'AquaPro', date: '2025-06-08', status: 'Em revisão', amount: 640.2 },
-  { id: 'inv-4', ref: 'FT-2025-0136', supplier: 'MobiForm', date: '2025-06-05', status: 'Duplicada', amount: 430 },
-]
-
-const initialActivities: Activity[] = [
-  { id: 'act-1', message: 'Fatura FT-2025-0142 marcada como pendente', timestamp: 'Hoje, 09:30' },
-  { id: 'act-2', message: 'Nova fatura FT-2025-0140 sincronizada', timestamp: 'Ontem, 17:10' },
-  { id: 'act-3', message: 'Duplicado detectado em MobiForm', timestamp: 'Ontem, 12:45' },
-]
-
 const statusOptions: InvoiceStatus[] = ['Pendente', 'Paga', 'Em revisão', 'Duplicada']
 const allStatusFilters = ['Todas', ...statusOptions] as const
 
@@ -111,6 +104,10 @@ const setXlsxHyperlink = (worksheet: XLSX.WorkSheet, address: string, url: strin
 
 const getStatusClassName = (status: InvoiceStatus) =>
   status.toLowerCase().replace(/\s+/g, '-')
+
+const normalizeNif = (value: string) => value.replace(/\D/g, '')
+const sanitizeFileNamePart = (value: string) =>
+  value.trim().replace(/[<>:"\/\\|?*\u0000-\u001F]/g, '-').replace(/\s+/g, ' ')
 
 const normalizeColumnName = (value: unknown) =>
   String(value ?? '')
@@ -304,7 +301,7 @@ const buildSummaryCards = (invoices: Invoice[]) => {
 function App() {
   const { user, error: authError, signIn, signOut } = useGoogleAuth()
 
-  const [invoices, setInvoices] = useState<Invoice[]>(initialInvoices)
+  const [invoices, setInvoices] = useState<Invoice[]>([])
   const [duplicateWarning, setDuplicateWarning] = useState('')
   const [qrValidation, setQrValidation] = useState<{ errors: string[]; warnings: string[] }>({ errors: [], warnings: [] })
   const [fileReadError, setFileReadError] = useState('')
@@ -313,18 +310,29 @@ function App() {
   const [sortKey, setSortKey] = useState<SortKey>('date')
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc')
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string>('')
-  const [activities, setActivities] = useState<Activity[]>(initialActivities)
+  const [activities, setActivities] = useState<Activity[]>([])
   const [workspaceError, setWorkspaceError] = useState('')
   const [workspaceSuccess, setWorkspaceSuccess] = useState('')
   const [lastUploadedDriveFile, setLastUploadedDriveFile] = useState<{ name: string; url: string } | null>(null)
+  const [workspaceConfigs, setWorkspaceConfigs] = useState<GoogleWorkspaceConfig[]>(() => loadWorkspaceConfigs())
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState(() => loadWorkspaceConfig()?.id ?? '')
+  const [newWorkspaceName, setNewWorkspaceName] = useState('')
+  const [showCreateWorkspaceDialog, setShowCreateWorkspaceDialog] = useState(false)
   const [workspaceReady, setWorkspaceReady] = useState(() => Boolean(loadWorkspaceConfig()))
   const [workspaceLoading, setWorkspaceLoading] = useState(false)
+  const [refreshingWorkspaces, setRefreshingWorkspaces] = useState(false)
   const [driveExcelFiles, setDriveExcelFiles] = useState<DriveExcelFile[]>([])
   const [selectedExcelFileId, setSelectedExcelFileId] = useState('')
   const [loadingExcelFiles, setLoadingExcelFiles] = useState(false)
   const [importingExcel, setImportingExcel] = useState(false)
   const [driveWorkbook, setDriveWorkbook] = useState<DriveWorkbookState | null>(null)
   const [invoiceFiles, setInvoiceFiles] = useState<File[]>([])
+  const [invoiceQrFields, setInvoiceQrFields] = useState<InvoiceQrFields[]>([])
+  const [supplierLookup, setSupplierLookup] = useState<Record<string, string>>({})
+  const [newSuppliers, setNewSuppliers] = useState<Array<{ nif: string; supplier: string }>>([])
+  const [supplierLookupError, setSupplierLookupError] = useState('')
+  const [isParsingFiles, setIsParsingFiles] = useState(false)
+  const [savingSuppliers, setSavingSuppliers] = useState(false)
   const [savingToGoogle, setSavingToGoogle] = useState(false)
   const [savingTable, setSavingTable] = useState(false)
   const formRef = useRef<HTMLFormElement | null>(null)
@@ -421,20 +429,148 @@ function App() {
     if (!files.length) return
 
     setInvoiceFiles(files)
+    setInvoiceQrFields([])
+    setSupplierLookup({})
+    setNewSuppliers([])
+    setSupplierLookupError('')
+    setIsParsingFiles(true)
     setDuplicateWarning('')
     setQrValidation({ errors: [], warnings: [] })
     setFileReadError('')
+    setWorkspaceError('')
     event.target.value = ''
+
+    const parsedFields: InvoiceQrFields[] = []
+    const qrErrors: string[] = []
+    const qrWarnings: string[] = []
+    const unreadableFiles: string[] = []
+
+    try {
+      for (const file of files) {
+        try {
+          const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+          let qrText: string
+
+          if (isPdf) {
+            qrText = await decodeQrFromPdf(file)
+          } else {
+            const imageUrl = URL.createObjectURL(file)
+            try {
+              const result = await new BrowserQRCodeReader().decodeFromImageUrl(imageUrl)
+              qrText = result.getText()
+            } finally {
+              URL.revokeObjectURL(imageUrl)
+            }
+          }
+
+          const result = parseInvoiceQr(qrText)
+          parsedFields.push(result.fields)
+          qrErrors.push(...result.errors.map((message) => `${file.name}: ${message}`))
+          qrWarnings.push(...result.warnings.map((message) => `${file.name}: ${message}`))
+        } catch (error) {
+          console.error(`Não foi possível ler o QR de ${file.name}:`, error)
+          parsedFields.push({ raw: {} })
+          unreadableFiles.push(file.name)
+        }
+      }
+
+      setInvoiceQrFields(parsedFields)
+      setQrValidation({ errors: qrErrors, warnings: qrWarnings })
+      setFileReadError(
+        unreadableFiles.length
+          ? `Não foi possível ler QR nestes ficheiros; serão enviados sem dados automáticos: ${unreadableFiles.join(', ')}`
+          : '',
+      )
+
+      const nifs = [...new Set(
+        parsedFields
+          .map((fields) => normalizeNif(fields.nif ?? ''))
+          .filter((nif) => /^\d{9}$/.test(nif)),
+      )]
+      if (nifs.length) {
+        const knownSuppliers: Record<string, string> = {}
+        const workspace = loadWorkspaceConfig()
+
+        if (workspace) {
+          const supplierRows = await loadSupplierRows(workspace.spreadsheetId)
+          for (const supplier of supplierRows) {
+            knownSuppliers[normalizeNif(supplier.nif)] = supplier.supplier
+          }
+        }
+
+        for (const invoice of invoices) {
+          const nifKey = invoice.nif ? normalizeNif(invoice.nif) : ''
+          if (nifKey && invoice.supplier && !knownSuppliers[nifKey]) {
+            knownSuppliers[nifKey] = invoice.supplier
+          }
+        }
+
+        setSupplierLookup(knownSuppliers)
+        const missingNifs = nifs.filter((nif) => !knownSuppliers[nif])
+        if (missingNifs.length && !workspace) {
+          setSupplierLookupError('Configura o Google Workspace para adicionar novos fornecedores à lista.')
+        } else {
+          setNewSuppliers(missingNifs.map((nif) => ({ nif, supplier: '' })))
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Não foi possível carregar a lista de fornecedores.'
+      setSupplierLookupError(message)
+      setWorkspaceError(message)
+    } finally {
+      setIsParsingFiles(false)
+    }
+  }
+
+  const handleSaveNewSuppliers = async () => {
+    const suppliers = newSuppliers.map(({ nif, supplier }) => ({ nif, supplier: supplier.trim() }))
+    if (suppliers.some((supplier) => !supplier.supplier)) {
+      setWorkspaceError('Preenche o nome de cada fornecedor antes de guardar.')
+      return
+    }
+
+    const workspace = loadWorkspaceConfig()
+    if (!workspace) {
+      setSupplierLookupError('Configura o Google Workspace para guardar os fornecedores.')
+      return
+    }
+
+    setSavingSuppliers(true)
+    setWorkspaceError('')
+    try {
+      await appendSupplierRows(workspace.spreadsheetId, suppliers)
+      setSupplierLookup((current) => ({
+        ...current,
+        ...Object.fromEntries(suppliers.map(({ nif, supplier }) => [normalizeNif(nif), supplier])),
+      }))
+      setNewSuppliers([])
+      setSupplierLookupError('')
+      setWorkspaceSuccess(`${suppliers.length} fornecedor(es) adicionado(s) à lista.`)
+    } catch (error) {
+      console.error('Erro ao guardar fornecedores:', error)
+      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível guardar os fornecedores.')
+    } finally {
+      setSavingSuppliers(false)
+    }
+  }
+
+  const handleCancelSupplierEntry = () => {
+    setInvoiceFiles([])
+    setInvoiceQrFields([])
+    setSupplierLookup({})
+    setNewSuppliers([])
+    setSupplierLookupError('')
+    setQrValidation({ errors: [], warnings: [] })
+    setFileReadError('')
+    setWorkspaceError('')
   }
 
   useEffect(() => {
-    if (user) return
-
     let intervalId: number | undefined
 
     const renderButton = () => {
-      if (window.google?.accounts?.id && googleButtonRef.current) {
-        signIn(googleButtonRef.current, true)
+      if (window.google?.accounts?.id) {
+        if (!user && googleButtonRef.current) signIn(googleButtonRef.current)
         if (intervalId !== undefined) window.clearInterval(intervalId)
       }
     }
@@ -461,22 +597,24 @@ function App() {
   }, [signIn, user])
 
   useEffect(() => {
-    if (googleButtonRef.current && !user) {
-      signIn(googleButtonRef.current)
+    if (!user) return
+    const workspace = workspaceConfigs.find((config) => config.id === selectedWorkspaceId)
+    if (!workspace) {
+      setWorkspaceReady(false)
+      setInvoices([])
+      return
     }
-  }, [signIn, user])
 
-  useEffect(() => {
-    const workspace = loadWorkspaceConfig()
-    if (!user || !workspace) return
+    let active = true
+    setWorkspaceReady(true)
+    setInvoices([])
+    setActivities([])
+    setSelectedInvoiceId('')
+    setDriveWorkbook(null)
 
     loadInvoiceRows(workspace.spreadsheetId)
       .then((rows) => {
-        if (!rows.length) {
-          setInvoices([])
-          return
-        }
-
+        if (!active) return
         const loadedInvoices = rows.map((row, index) => {
           const statusValue = String(row[4] ?? '').trim()
           const status: InvoiceStatus = statusOptions.includes(statusValue as InvoiceStatus)
@@ -484,7 +622,7 @@ function App() {
             : statusValue.toLowerCase() === 'sim' ? 'Paga' : 'Pendente'
 
           return {
-            id: `sheet-${index}-${String(row[10] ?? row[0] ?? index)}`,
+            id: `${workspace.id}-${index}-${String(row[10] ?? row[0] ?? index)}`,
             ref: String(row[10] ?? row[0] ?? '').trim(),
             supplier: String(row[8] ?? '').trim(),
             date: excelDateToInput(row[2]),
@@ -502,13 +640,18 @@ function App() {
             sheetValues: [...row],
           }
         }).filter((invoice) => invoice.ref || invoice.supplier)
-
         setInvoices(loadedInvoices)
       })
       .catch((error) => {
-        setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível carregar a folha Google.')
+        if (active) {
+          setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível carregar a folha Google.')
+        }
       })
-  }, [user])
+
+    return () => {
+      active = false
+    }
+  }, [user, selectedWorkspaceId, workspaceConfigs])
 
   if (!user) {
     return (
@@ -532,6 +675,19 @@ function App() {
       setWorkspaceError('Seleciona pelo menos um ficheiro de fatura antes de enviar.')
       return
     }
+    if (isParsingFiles) return
+    if (supplierLookupError) {
+      setWorkspaceError(supplierLookupError)
+      return
+    }
+    if (newSuppliers.length) {
+      setWorkspaceError('Adiciona os novos fornecedores à lista antes de enviar as faturas.')
+      return
+    }
+    if (invoiceQrFields.length !== invoiceFiles.length) {
+      setWorkspaceError('A leitura dos ficheiros ainda não terminou. Tenta novamente.')
+      return
+    }
 
     setSavingToGoogle(true)
     setWorkspaceError('')
@@ -541,9 +697,6 @@ function App() {
     const savedInvoices: Invoice[] = []
     const uploadedDriveFiles: { name: string; url: string }[] = []
     const duplicateFiles: string[] = []
-    const qrErrors: string[] = []
-    const qrWarnings: string[] = []
-    const unreadableFiles: string[] = []
 
     try {
       const workspace = loadWorkspaceConfig()
@@ -553,43 +706,19 @@ function App() {
 
       const invoiceFolderId = await ensureInvoiceFolder(workspace)
 
-      for (const file of invoiceFiles) {
-        let fields: InvoiceQrFields = { raw: {} }
-
-        try {
-          const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
-          let qrText: string
-
-          if (isPdf) {
-            qrText = await decodeQrFromPdf(file)
-          } else {
-            const imageUrl = URL.createObjectURL(file)
-            try {
-              const result = await new BrowserQRCodeReader().decodeFromImageUrl(imageUrl)
-              qrText = result.getText()
-            } finally {
-              URL.revokeObjectURL(imageUrl)
-            }
-          }
-
-          const qrResult = parseInvoiceQr(qrText)
-          fields = qrResult.fields
-          qrErrors.push(...qrResult.errors.map((message) => `${file.name}: ${message}`))
-          qrWarnings.push(...qrResult.warnings.map((message) => `${file.name}: ${message}`))
-        } catch (error) {
-          console.error(`Não foi possível ler o QR de ${file.name}:`, error)
-          unreadableFiles.push(file.name)
-        }
-
+      for (const [fileIndex, file] of invoiceFiles.entries()) {
+        const fields = invoiceQrFields[fileIndex] ?? { raw: {} }
         const fileReference = file.name.replace(/\.[^.]+$/, '').trim()
         const ref = fields.documentNumber?.trim() || fileReference || 'Fatura sem referência'
-        const supplier = 'Por identificar'
+        const supplier = supplierLookup[normalizeNif(fields.nif ?? '')] || 'Por identificar'
         const date = fields.date || new Date().toISOString().slice(0, 10)
         const amount = fields.amount ?? 0
         const duplicateMatch = findDuplicateInvoice(nextInvoices, { ref, supplier, date, amount })
         if (duplicateMatch) duplicateFiles.push(file.name)
 
-        const fileName = file.name
+        const extensionStart = file.name.lastIndexOf('.')
+        const extension = extensionStart > 0 ? file.name.slice(extensionStart) : ''
+        const fileName = `${sanitizeFileNamePart(supplier)} - ${sanitizeFileNamePart(ref)} - ${date}${extension}`
         const uploaded = await uploadFileToDrive(
           file,
           fileName,
@@ -650,6 +779,8 @@ function App() {
 
       setInvoices(nextInvoices)
       setInvoiceFiles([])
+      setInvoiceQrFields([])
+      setSupplierLookup({})
       setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
       setActivities((current) => [
         ...savedInvoices.map((invoice, index) => ({
@@ -664,6 +795,7 @@ function App() {
       console.error('Erro ao guardar no Google:', error)
       setInvoices(nextInvoices)
       setInvoiceFiles(invoiceFiles.slice(savedInvoices.length))
+      setInvoiceQrFields(invoiceQrFields.slice(savedInvoices.length))
       if (savedInvoices.length) {
         setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
         setActivities((current) => [
@@ -680,12 +812,6 @@ function App() {
         ? `${savedInvoices.length} de ${invoiceFiles.length} ficheiro(s) foram guardados antes do erro. ${errorMessage}`
         : errorMessage)
     } finally {
-      setQrValidation({ errors: qrErrors, warnings: qrWarnings })
-      setFileReadError(
-        unreadableFiles.length
-          ? `Não foi possível ler QR nestes ficheiros; foram enviados sem dados automáticos: ${unreadableFiles.join(', ')}`
-          : '',
-      )
       if (duplicateFiles.length) {
         setDuplicateWarning(`Faturas duplicadas: ${duplicateFiles.join(', ')}`)
       } else {
@@ -843,13 +969,85 @@ function App() {
     }
   }
 
-  const handleSetupWorkspace = async () => {
+  const handleWorkspaceChange = (event: ChangeEvent<HTMLSelectElement>) => {
+    const workspaceId = event.target.value
+    selectWorkspaceConfig(workspaceId)
+    setSelectedWorkspaceId(workspaceId)
+    setWorkspaceReady(true)
+    setWorkspaceError('')
+    setWorkspaceSuccess('')
+    setLastUploadedDriveFile(null)
+    setDriveWorkbook(null)
+    setDriveExcelFiles([])
+    setSelectedExcelFileId('')
+    setInvoices([])
+    setSelectedInvoiceId('')
+    setActivities([])
+    setSearchTerm('')
+    setStatusFilter('Todas')
+    setInvoiceFiles([])
+    setInvoiceQrFields([])
+    setSupplierLookup({})
+    setNewSuppliers([])
+    setSupplierLookupError('')
+    setQrValidation({ errors: [], warnings: [] })
+    setFileReadError('')
+  }
+
+  const handleRefreshWorkspaces = async () => {
+    setRefreshingWorkspaces(true)
+    setWorkspaceError('')
+    setWorkspaceSuccess('')
+
+    try {
+      const configs = await listGoogleWorkspaceConfigs()
+      setWorkspaceConfigs(configs)
+      const selected = loadWorkspaceConfig()
+      setSelectedWorkspaceId(selected?.id ?? '')
+      setWorkspaceReady(Boolean(selected))
+      setWorkspaceSuccess('Lista de estruturas atualizada.')
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível carregar as estruturas do Google Drive.')
+    } finally {
+      setRefreshingWorkspaces(false)
+    }
+  }
+
+  const handleCreateWorkspace = async () => {
+    const structureName = newWorkspaceName.trim()
+    if (!structureName) {
+      setWorkspaceError('Indica o nome da nova estrutura.')
+      return
+    }
+
     setWorkspaceLoading(true)
     setWorkspaceError('')
 
     try {
-      await setupGoogleWorkspace()
+      const workspace = await setupGoogleWorkspace(structureName)
+      setWorkspaceConfigs(loadWorkspaceConfigs())
+      setSelectedWorkspaceId(workspace.id)
       setWorkspaceReady(true)
+      setShowCreateWorkspaceDialog(false)
+      setNewWorkspaceName('')
+      setWorkspaceSuccess(`Estrutura "${workspace.name}" criada e selecionada.`)
+      setDriveWorkbook(null)
+      setDriveExcelFiles([])
+      setSelectedExcelFileId('')
+      setInvoices([])
+      setSelectedInvoiceId('')
+      setActivities([])
+      setSearchTerm('')
+      setStatusFilter('Todas')
+      setInvoiceFiles([])
+      setInvoiceQrFields([])
+      setSupplierLookup({})
+      setNewSuppliers([])
+      setSupplierLookupError('')
+      setQrValidation({ errors: [], warnings: [] })
+      setFileReadError('')
+      setLastUploadedDriveFile(null)
+      setLastUploadedDriveFile(null)
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível configurar o Google Drive e Sheets.')
     } finally {
@@ -1068,14 +1266,6 @@ function App() {
           </div>
         </div>
 
-        <nav className="nav" aria-label="Navegação principal">
-          <button type="button" className="nav-item active">Dashboard</button>
-          <button type="button" className="nav-item">Faturas</button>
-          <button type="button" className="nav-item">Fornecedores</button>
-          <button type="button" className="nav-item">Pagamentos</button>
-          <button type="button" className="nav-item">Relatórios</button>
-        </nav>
-
         <div className="sidebar-card">
           <p className="card-label">Conta Google</p>
           <strong>{user.name}</strong>
@@ -1087,15 +1277,46 @@ function App() {
 
         <div className="sidebar-card">
           <p className="card-label">Status Google</p>
-          <strong>{workspaceReady ? 'Estrutura configurada' : 'Configuração necessária'}</strong>
+          <strong>
+            {workspaceReady
+              ? `Estrutura ativa: ${workspaceConfigs.find((workspace) => workspace.id === selectedWorkspaceId)?.name ?? ''}`
+              : 'Seleciona ou cria uma estrutura'}
+          </strong>
+          {workspaceConfigs.length > 0 ? (
+            <label className="workspace-selector">
+              <span>Estruturas disponíveis</span>
+              <select
+                value={selectedWorkspaceId}
+                onChange={handleWorkspaceChange}
+                disabled={workspaceLoading || refreshingWorkspaces || savingToGoogle || isParsingFiles || savingSuppliers}
+              >
+                {workspaceConfigs.map((workspace) => (
+                  <option key={workspace.id} value={workspace.id}>{workspace.name}</option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <span>Sem estruturas configuradas.</span>
+          )}
+          <button
+            type="button"
+            className="account-button"
+            onClick={handleRefreshWorkspaces}
+            disabled={workspaceLoading || refreshingWorkspaces || savingToGoogle || isParsingFiles || savingSuppliers}
+          >
+            {refreshingWorkspaces ? 'A atualizar…' : 'Atualizar estruturas'}
+          </button>
           {user.role === 'admin' && (
             <button
               type="button"
               className="account-button"
-              onClick={handleSetupWorkspace}
-              disabled={workspaceLoading}
+              onClick={() => {
+                setWorkspaceError('')
+                setShowCreateWorkspaceDialog(true)
+              }}
+              disabled={workspaceLoading || refreshingWorkspaces || savingToGoogle || isParsingFiles || savingSuppliers}
             >
-              {workspaceLoading ? 'A configurar…' : workspaceReady ? 'Verificar novamente' : 'Criar estrutura Google'}
+              Criar nova estrutura
             </button>
           )}
           {workspaceError && <span className="workspace-error">{workspaceError}</span>}
@@ -1111,7 +1332,9 @@ function App() {
       <main className="main-panel">
         <header className="topbar">
           <div>
-            <p className="eyebrow">Visão geral</p>
+            <p className="eyebrow">
+              {workspaceConfigs.find((workspace) => workspace.id === selectedWorkspaceId)?.name ?? 'Visão geral'}
+            </p>
             <h2>Controlo de faturação</h2>
           </div>
 
@@ -1334,7 +1557,7 @@ function App() {
                     type="button"
                     className="secondary-button"
                     onClick={() => fileInputRef.current?.click()}
-                    disabled={savingToGoogle}
+                    disabled={savingToGoogle || isParsingFiles || savingSuppliers || newSuppliers.length > 0}
                   >
                     Escolher ficheiros
                   </button>
@@ -1345,7 +1568,7 @@ function App() {
                   type="file"
                   accept="image/*,.pdf"
                   multiple
-                  disabled={savingToGoogle}
+                  disabled={savingToGoogle || isParsingFiles || savingSuppliers || newSuppliers.length > 0}
                   className="sr-only"
                   onChange={handleImageUpload}
                 />
@@ -1365,6 +1588,8 @@ function App() {
                   </div>
                 )}
 
+                {isParsingFiles && <p>A ler os QR e a verificar os fornecedores…</p>}
+                {supplierLookupError && <div className="warning-banner">{supplierLookupError}</div>}
                 {fileReadError && <div className="warning-banner warning-alert">{fileReadError}</div>}
 
                 {duplicateWarning && <div className="warning-banner warning-alert">{duplicateWarning}</div>}
@@ -1385,11 +1610,26 @@ function App() {
                   </div>
                 )}
 
-                <p>Seleciona uma imagem ou PDF. Os dados detetados por QR são preenchidos automaticamente.</p>
+                <p>
+                  {isParsingFiles
+                    ? 'A preparar os ficheiros selecionados…'
+                    : 'Seleciona uma imagem ou PDF. Os dados detetados por QR são preenchidos automaticamente.'}
+                </p>
               </div>
 
               <div className="form-actions">
-                <button type="submit" className="primary-button full-width" disabled={savingToGoogle || !invoiceFiles.length}>
+                <button
+                  type="submit"
+                  className="primary-button full-width"
+                  disabled={
+                    savingToGoogle ||
+                    isParsingFiles ||
+                    savingSuppliers ||
+                    Boolean(supplierLookupError) ||
+                    newSuppliers.length > 0 ||
+                    !invoiceFiles.length
+                  }
+                >
                   {savingToGoogle ? 'A enviar ficheiros…' : 'Enviar faturas'}
                 </button>
               </div>
@@ -1535,6 +1775,100 @@ function App() {
           </article>
         </section>
       </main>
+      {newSuppliers.length > 0 && (
+        <div className="supplier-modal-backdrop">
+          <section className="supplier-modal" role="dialog" aria-modal="true" aria-labelledby="supplier-modal-title">
+            <p className="eyebrow">Novo fornecedor</p>
+            <h2 id="supplier-modal-title">Associar NIF a fornecedor</h2>
+            <p>Indica o nome de cada fornecedor para o adicionar à lista.</p>
+            <div className="supplier-modal-fields">
+              {newSuppliers.map((entry, index) => (
+                <label key={entry.nif} className="field">
+                  <span>NIF {entry.nif}</span>
+                  <input
+                    type="text"
+                    value={entry.supplier}
+                    autoFocus={index === 0}
+                    onChange={(event) => {
+                      setNewSuppliers((current) => current.map((supplier) =>
+                        supplier.nif === entry.nif ? { ...supplier, supplier: event.target.value } : supplier,
+                      ))
+                      setWorkspaceError('')
+                    }}
+                    placeholder="Nome do fornecedor"
+                  />
+                </label>
+              ))}
+            </div>
+            {workspaceError && <div className="warning-banner">{workspaceError}</div>}
+            <div className="supplier-modal-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleCancelSupplierEntry}
+                disabled={savingSuppliers}
+              >
+                Cancelar envio
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={handleSaveNewSuppliers}
+                disabled={savingSuppliers || newSuppliers.some((entry) => !entry.supplier.trim())}
+              >
+                {savingSuppliers ? 'A guardar…' : 'Adicionar fornecedores'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+      {showCreateWorkspaceDialog && user.role === 'admin' && (
+        <div className="supplier-modal-backdrop">
+          <section className="supplier-modal" role="dialog" aria-modal="true" aria-labelledby="workspace-modal-title">
+            <p className="eyebrow">Google Drive</p>
+            <h2 id="workspace-modal-title">Criar nova estrutura</h2>
+            <p>
+              Será criada em <strong>Faturas/{newWorkspaceName.trim() || 'nome da estrutura'}</strong> com pastas
+              para faturas e comprovativos, e uma folha “Faturas excel”.
+            </p>
+            <label className="field">
+              <span>Nome da estrutura</span>
+              <input
+                type="text"
+                value={newWorkspaceName}
+                onChange={(event) => {
+                  setNewWorkspaceName(event.target.value)
+                  setWorkspaceError('')
+                }}
+                placeholder="Ex.: Empresa A"
+                autoFocus
+              />
+            </label>
+            {workspaceError && <div className="warning-banner">{workspaceError}</div>}
+            <div className="supplier-modal-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => {
+                  setShowCreateWorkspaceDialog(false)
+                  setWorkspaceError('')
+                }}
+                disabled={workspaceLoading || refreshingWorkspaces}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={handleCreateWorkspace}
+                disabled={workspaceLoading || refreshingWorkspaces || !newWorkspaceName.trim()}
+              >
+                {workspaceLoading ? 'A criar…' : 'Criar estrutura'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   )
 }

@@ -1,4 +1,6 @@
 export type GoogleWorkspaceConfig = {
+  id: string
+  name: string
   rootFolderId: string
   invoiceFolderId: string
   proofFolderId: string
@@ -7,7 +9,9 @@ export type GoogleWorkspaceConfig = {
   spreadsheetId: string
 }
 
-const CONFIG_KEY = 'app-faturas-google-workspace'
+const CONFIGS_KEY = 'app-faturas-google-workspaces'
+const ACTIVE_CONFIG_KEY = 'app-faturas-active-workspace'
+const LEGACY_CONFIG_KEY = 'app-faturas-google-workspace'
 const TOKEN_REFRESH_MARGIN_MS = 60_000
 
 let cachedGoogleAccessToken: { value: string; expiresAt: number } | null = null
@@ -15,7 +19,6 @@ let pendingGoogleAccessToken: Promise<string> | null = null
 let tokenCacheGeneration = 0
 
 const folderNames = [
-  'Comprovativos',
   'Exportações',
   'Cópias de segurança',
 ] as const
@@ -29,17 +32,63 @@ const invoiceHeaders = [
 
 const supplierHeaders = ['NIF', 'Fornecedor']
 
-export const loadWorkspaceConfig = (): GoogleWorkspaceConfig | null => {
+const isWorkspaceConfig = (value: unknown): value is GoogleWorkspaceConfig => {
+  if (!value || typeof value !== 'object') return false
+  const config = value as Record<string, unknown>
+  return ['id', 'name', 'rootFolderId', 'invoiceFolderId', 'proofFolderId', 'exportFolderId', 'backupFolderId', 'spreadsheetId']
+    .every((key) => typeof config[key] === 'string')
+}
+
+const writeWorkspaceConfigs = (configs: GoogleWorkspaceConfig[]) => {
+  localStorage.setItem(CONFIGS_KEY, JSON.stringify(configs))
+}
+
+export const loadWorkspaceConfigs = (): GoogleWorkspaceConfig[] => {
   try {
-    const value = localStorage.getItem(CONFIG_KEY)
-    return value ? JSON.parse(value) as GoogleWorkspaceConfig : null
+    const storedConfigs = localStorage.getItem(CONFIGS_KEY)
+    if (storedConfigs) {
+      const parsed = JSON.parse(storedConfigs) as unknown
+      return Array.isArray(parsed) ? parsed.filter(isWorkspaceConfig) : []
+    }
+
+    const legacyValue = localStorage.getItem(LEGACY_CONFIG_KEY)
+    if (!legacyValue) return []
+
+    const legacy = JSON.parse(legacyValue) as Omit<GoogleWorkspaceConfig, 'id' | 'name'>
+    if (!legacy.spreadsheetId) return []
+    const migratedConfig: GoogleWorkspaceConfig = {
+      ...legacy,
+      id: legacy.spreadsheetId,
+      name: 'Estrutura atual',
+    }
+    writeWorkspaceConfigs([migratedConfig])
+    localStorage.setItem(ACTIVE_CONFIG_KEY, migratedConfig.id)
+    return [migratedConfig]
   } catch {
-    return null
+    return []
   }
 }
 
+export const loadWorkspaceConfig = (): GoogleWorkspaceConfig | null => {
+  const configs = loadWorkspaceConfigs()
+  const activeId = localStorage.getItem(ACTIVE_CONFIG_KEY)
+  const activeConfig = configs.find((config) => config.id === activeId) ?? configs[0] ?? null
+  if (activeConfig && activeId !== activeConfig.id) {
+    localStorage.setItem(ACTIVE_CONFIG_KEY, activeConfig.id)
+  }
+  return activeConfig
+}
+
+export const selectWorkspaceConfig = (id: string) => {
+  const config = loadWorkspaceConfigs().find((workspace) => workspace.id === id)
+  if (!config) throw new Error('A estrutura selecionada não está disponível.')
+  localStorage.setItem(ACTIVE_CONFIG_KEY, id)
+}
+
 export const saveWorkspaceConfig = (config: GoogleWorkspaceConfig) => {
-  localStorage.setItem(CONFIG_KEY, JSON.stringify(config))
+  const configs = loadWorkspaceConfigs()
+  writeWorkspaceConfigs([config, ...configs.filter((workspace) => workspace.id !== config.id)])
+  localStorage.setItem(ACTIVE_CONFIG_KEY, config.id)
 }
 
 const waitForGoogle = () => new Promise<void>((resolve, reject) => {
@@ -78,40 +127,56 @@ export const requestGoogleAccessToken = async (prompt = ''): Promise<string> => 
   if (!prompt && pendingGoogleAccessToken) return pendingGoogleAccessToken
 
   const generation = tokenCacheGeneration
-  const tokenRequest = (async () => {
-    await waitForGoogle()
+  const startTokenRequest = () => new Promise<string>((resolve, reject) => {
     const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID?.trim()
     if (!clientId) throw new Error('VITE_GOOGLE_CLIENT_ID não está configurado.')
 
-    return new Promise<string>((resolve, reject) => {
-      const tokenClient = window.google?.accounts?.oauth2?.initTokenClient({
-        client_id: clientId,
-        scope: 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/spreadsheets',
-        callback: (response) => {
-          if (response.error || !response.access_token) {
-            reject(new Error(response.error || 'Não foi concedida autorização para Drive e Sheets.'))
-            return
+    let timeoutId: number | undefined
+    const tokenClient = window.google?.accounts?.oauth2?.initTokenClient({
+      client_id: clientId,
+      scope: 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/spreadsheets',
+      callback: (response) => {
+        if (timeoutId === undefined) return
+        window.clearTimeout(timeoutId)
+        timeoutId = undefined
+
+        if (response.error || !response.access_token) {
+          reject(new Error(response.error || 'Não foi concedida autorização para Drive e Sheets.'))
+          return
+        }
+
+        const expiresInSeconds = Number(response.expires_in) || 3600
+        if (generation === tokenCacheGeneration) {
+          cachedGoogleAccessToken = {
+            value: response.access_token,
+            expiresAt: Date.now() + expiresInSeconds * 1000 - TOKEN_REFRESH_MARGIN_MS,
           }
-
-          const expiresInSeconds = Number(response.expires_in) || 3600
-          if (generation === tokenCacheGeneration) {
-            cachedGoogleAccessToken = {
-              value: response.access_token,
-              expiresAt: Date.now() + expiresInSeconds * 1000 - TOKEN_REFRESH_MARGIN_MS,
-            }
-          }
-          resolve(response.access_token)
-        },
-      })
-
-      if (!tokenClient) {
-        reject(new Error('Não foi possível iniciar a autorização Drive/Sheets.'))
-        return
-      }
-
-      tokenClient.requestAccessToken(prompt ? { prompt } : undefined)
+        }
+        resolve(response.access_token)
+      },
     })
-  })()
+
+    if (!tokenClient) {
+      reject(new Error('Não foi possível iniciar a autorização Drive/Sheets.'))
+      return
+    }
+
+    timeoutId = window.setTimeout(() => {
+      timeoutId = undefined
+      reject(new Error('A autorização Google não respondeu. Verifica se o pop-up foi bloqueado e tenta novamente.'))
+    }, 30_000)
+
+    try {
+      tokenClient.requestAccessToken(prompt ? { prompt } : undefined)
+    } catch (error) {
+      window.clearTimeout(timeoutId)
+      timeoutId = undefined
+      reject(error)
+    }
+  })
+  const tokenRequest = window.google?.accounts?.oauth2
+    ? startTokenRequest()
+    : waitForGoogle().then(startTokenRequest)
 
   if (!prompt) pendingGoogleAccessToken = tokenRequest
 
@@ -129,34 +194,49 @@ export const clearGoogleAccessToken = () => {
 }
 
 const googleFetch = async (accessToken: string, url: string, options: RequestInit = {}) => {
-  const response = await fetch(url, {
-    ...options,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-      ...(options.headers ?? {}),
-    },
-  })
+  const controller = new AbortController()
+  const timeoutId = window.setTimeout(() => controller.abort(), 60_000)
 
-  if (!response.ok) {
-    let detail = ''
-    try {
-      const body = await response.json() as { error?: { message?: string } }
-      detail = body.error?.message ?? ''
-    } catch {
-      detail = await response.text()
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        ...(options.headers ?? {}),
+      },
+    })
+
+    if (!response.ok) {
+      let detail = ''
+      try {
+        const body = await response.json() as { error?: { message?: string } }
+        detail = body.error?.message ?? ''
+      } catch {
+        detail = await response.text()
+      }
+      throw new Error(detail || `Erro Google (${response.status}).`)
     }
-    throw new Error(detail || `Erro Google (${response.status}).`)
-  }
 
-  if (response.status === 204) return null
-  return response.json()
+    if (response.status === 204) return null
+    return await response.json()
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error('A ligação ao Google Drive/Sheets demorou demasiado tempo. Tenta novamente.')
+    }
+    throw error
+  } finally {
+    window.clearTimeout(timeoutId)
+  }
 }
 
 const escapeQuery = (value: string) => value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
 
 const findFolder = async (accessToken: string, name: string, parentId?: string) => {
-  const parentClause = parentId ? ` and '${escapeQuery(parentId)}' in parents` : ''
+  const parentClause = parentId
+    ? ` and '${escapeQuery(parentId)}' in parents`
+    : ` and 'root' in parents`
   const query = encodeURIComponent(
     `name='${escapeQuery(name)}' and mimeType='application/vnd.google-apps.folder' and trashed=false${parentClause}`,
   )
@@ -259,39 +339,48 @@ const shareWithUsers = async (accessToken: string, fileId: string, emails: strin
   }
 }
 
-export const setupGoogleWorkspace = async (): Promise<GoogleWorkspaceConfig> => {
-  const accessToken = await requestGoogleAccessToken('consent')
+export const setupGoogleWorkspace = async (name: string): Promise<GoogleWorkspaceConfig> => {
+  const structureName = name.trim()
+  if (!structureName) throw new Error('Indica o nome da estrutura.')
+  if (loadWorkspaceConfigs().some((workspace) => workspace.name.toLocaleLowerCase() === structureName.toLocaleLowerCase())) {
+    throw new Error(`Já existe uma estrutura com o nome "${structureName}".`)
+  }
 
-  const root = await createFolder(accessToken, 'Faturas')
-  const invoiceFolder = await createFolder(accessToken, 'Faturas', root.id)
+  const accessToken = await requestGoogleAccessToken()
+  const driveRoot = await createFolder(accessToken, 'Faturas')
+  const structureFolder = await createFolder(accessToken, structureName, driveRoot.id)
+  const invoiceFolder = await createFolder(accessToken, 'Faturas', structureFolder.id)
+  const proofFolder = await createFolder(accessToken, 'Comprovativos', structureFolder.id)
   const createdFolders: Record<(typeof folderNames)[number], { id: string; name: string }> = {} as never
 
   for (const name of folderNames) {
-    createdFolders[name] = await createFolder(accessToken, name, root.id)
+    createdFolders[name] = await createFolder(accessToken, name, structureFolder.id)
   }
 
-  const spreadsheetTitle = 'Faturas - Registos'
-  let spreadsheet = await findSpreadsheet(accessToken, spreadsheetTitle, root.id)
+  const spreadsheetTitle = 'Faturas excel'
+  let spreadsheet = await findSpreadsheet(accessToken, spreadsheetTitle, structureFolder.id)
   if (!spreadsheet) {
     const created = await createSpreadsheet(accessToken, spreadsheetTitle)
     spreadsheet = { id: created.spreadsheetId, name: spreadsheetTitle }
-    await moveSpreadsheetToFolder(accessToken, spreadsheet.id, root.id)
+    await moveSpreadsheetToFolder(accessToken, spreadsheet.id, structureFolder.id)
+    await writeHeadersAndProtect(accessToken, spreadsheet.id)
   }
-
-  await writeHeadersAndProtect(accessToken, spreadsheet.id)
 
   const emails = (import.meta.env.VITE_AUTHORIZED_USERS ?? '')
     .split(',')
     .map((email) => email.trim())
     .filter(Boolean)
 
-  await shareWithUsers(accessToken, root.id, emails)
+  await shareWithUsers(accessToken, driveRoot.id, emails)
+  await shareWithUsers(accessToken, structureFolder.id, emails)
   await shareWithUsers(accessToken, spreadsheet.id, emails)
 
   const config: GoogleWorkspaceConfig = {
-    rootFolderId: root.id,
+    id: spreadsheet.id,
+    name: structureName,
+    rootFolderId: structureFolder.id,
     invoiceFolderId: invoiceFolder.id,
-    proofFolderId: createdFolders['Comprovativos'].id,
+    proofFolderId: proofFolder.id,
     exportFolderId: createdFolders['Exportações'].id,
     backupFolderId: createdFolders['Cópias de segurança'].id,
     spreadsheetId: spreadsheet.id,
@@ -299,6 +388,95 @@ export const setupGoogleWorkspace = async (): Promise<GoogleWorkspaceConfig> => 
 
   saveWorkspaceConfig(config)
   return config
+}
+
+export const listGoogleWorkspaceConfigs = async (): Promise<GoogleWorkspaceConfig[]> => {
+  const accessToken = await requestGoogleAccessToken()
+  const driveRoot = await findFolder(accessToken, 'Faturas')
+  if (!driveRoot) return loadWorkspaceConfigs()
+
+  const rootQuery = encodeURIComponent(
+    `'${escapeQuery(driveRoot.id)}' in parents and trashed=false`,
+  )
+  const rootData = await googleFetch(
+    accessToken,
+    `https://www.googleapis.com/drive/v3/files?q=${rootQuery}&fields=files(id,name,mimeType)&pageSize=100`,
+  ) as { files?: Array<{ id: string; name: string; mimeType?: string }> }
+
+  const remoteConfigs = await Promise.all((rootData.files ?? [])
+    .filter((item) => item.mimeType === 'application/vnd.google-apps.folder')
+    .map(async (structureFolder) => {
+      const childQuery = encodeURIComponent(`'${escapeQuery(structureFolder.id)}' in parents and trashed=false`)
+      const childData = await googleFetch(
+        accessToken,
+        `https://www.googleapis.com/drive/v3/files?q=${childQuery}&fields=files(id,name,mimeType)&pageSize=100`,
+      ) as { files?: Array<{ id: string; name: string; mimeType?: string }> }
+      const children = childData.files ?? []
+      const invoiceFolder = children.find((file) => file.name === 'Faturas' && file.mimeType === 'application/vnd.google-apps.folder')
+      const proofFolder = children.find((file) => file.name === 'Comprovativos' && file.mimeType === 'application/vnd.google-apps.folder')
+      const exportFolder = children.find((file) => file.name === 'Exportações' && file.mimeType === 'application/vnd.google-apps.folder')
+      const backupFolder = children.find((file) => file.name === 'Cópias de segurança' && file.mimeType === 'application/vnd.google-apps.folder')
+      const spreadsheet = children.find((file) =>
+        file.name === 'Faturas excel' && file.mimeType === 'application/vnd.google-apps.spreadsheet',
+      )
+
+      if (!invoiceFolder || !proofFolder || !spreadsheet) return null
+
+      return {
+        id: spreadsheet.id,
+        name: structureFolder.name,
+        rootFolderId: structureFolder.id,
+        invoiceFolderId: invoiceFolder.id,
+        proofFolderId: proofFolder.id,
+        exportFolderId: exportFolder?.id ?? structureFolder.id,
+        backupFolderId: backupFolder?.id ?? structureFolder.id,
+        spreadsheetId: spreadsheet.id,
+      } satisfies GoogleWorkspaceConfig
+    }))
+
+  const rootItems = rootData.files ?? []
+  const legacyInvoiceFolder = rootItems.find((item) =>
+    item.name === 'Faturas' && item.mimeType === 'application/vnd.google-apps.folder',
+  )
+  const legacyProofFolder = rootItems.find((item) =>
+    item.name === 'Comprovativos' && item.mimeType === 'application/vnd.google-apps.folder',
+  )
+  const legacyExportFolder = rootItems.find((item) =>
+    item.name === 'Exportações' && item.mimeType === 'application/vnd.google-apps.folder',
+  )
+  const legacyBackupFolder = rootItems.find((item) =>
+    item.name === 'Cópias de segurança' && item.mimeType === 'application/vnd.google-apps.folder',
+  )
+  const legacySpreadsheet = rootItems.find((item) =>
+    item.name === 'Faturas - Registos' && item.mimeType === 'application/vnd.google-apps.spreadsheet',
+  )
+  if (legacyInvoiceFolder && legacyProofFolder && legacySpreadsheet) {
+    remoteConfigs.push({
+      id: legacySpreadsheet.id,
+      name: 'Estrutura atual',
+      rootFolderId: driveRoot.id,
+      invoiceFolderId: legacyInvoiceFolder.id,
+      proofFolderId: legacyProofFolder.id,
+      exportFolderId: legacyExportFolder?.id ?? driveRoot.id,
+      backupFolderId: legacyBackupFolder?.id ?? driveRoot.id,
+      spreadsheetId: legacySpreadsheet.id,
+    })
+  }
+
+  const mergedConfigs = new Map<string, GoogleWorkspaceConfig>()
+  for (const config of loadWorkspaceConfigs()) mergedConfigs.set(config.id, config)
+  for (const config of remoteConfigs) {
+    if (config) mergedConfigs.set(config.id, config)
+  }
+  const configs = [...mergedConfigs.values()]
+  writeWorkspaceConfigs(configs)
+
+  const activeId = localStorage.getItem(ACTIVE_CONFIG_KEY)
+  if (!configs.some((config) => config.id === activeId) && configs[0]) {
+    localStorage.setItem(ACTIVE_CONFIG_KEY, configs[0].id)
+  }
+
+  return configs
 }
 
 export const ensureInvoiceFolder = async (workspace: GoogleWorkspaceConfig | null): Promise<string> => {
@@ -473,6 +651,38 @@ export const loadInvoiceRows = async (spreadsheetId: string): Promise<unknown[][
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Faturas!A2:T10000`,
   ) as { values?: unknown[][] }
   return data.values ?? []
+}
+
+export const loadSupplierRows = async (spreadsheetId: string): Promise<Array<{ nif: string; supplier: string }>> => {
+  const accessToken = await requestGoogleAccessToken()
+  const data = await googleFetch(
+    accessToken,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/Fornecedores!A2:B10000`,
+  ) as { values?: unknown[][] }
+
+  return (data.values ?? [])
+    .map((row) => ({ nif: String(row[0] ?? '').trim(), supplier: String(row[1] ?? '').trim() }))
+    .filter((entry) => entry.nif && entry.supplier)
+}
+
+export const appendSupplierRows = async (
+  spreadsheetId: string,
+  suppliers: Array<{ nif: string; supplier: string }>,
+): Promise<void> => {
+  if (!suppliers.length) return
+
+  const accessToken = await requestGoogleAccessToken()
+  await googleFetch(
+    accessToken,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/Fornecedores!A:B:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        majorDimension: 'ROWS',
+        values: suppliers.map(({ nif, supplier }) => [nif, supplier]),
+      }),
+    },
+  )
 }
 
 export const saveInvoiceRows = async (spreadsheetId: string, rows: unknown[][]): Promise<void> => {
