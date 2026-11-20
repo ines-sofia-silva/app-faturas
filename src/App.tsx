@@ -99,6 +99,16 @@ const formatDate = (value: string) =>
     year: 'numeric',
   })
 
+const googleSheetHyperlink = (url: string) => {
+  const escapedUrl = url.replace(/"/g, '""')
+  return `=HYPERLINK("${escapedUrl}","${escapedUrl}")`
+}
+
+const setXlsxHyperlink = (worksheet: XLSX.WorkSheet, address: string, url: string) => {
+  const cell = worksheet[address]
+  if (cell) cell.l = { Target: url, Tooltip: 'Abrir comprovativo' }
+}
+
 const getStatusClassName = (status: InvoiceStatus) =>
   status.toLowerCase().replace(/\s+/g, '-')
 
@@ -194,21 +204,63 @@ const buildDriveWorkbookRows = (
   return row
 })
 
+const buildWorkspaceSheetRows = (invoices: Invoice[], userName: string) => invoices.map((invoice) => {
+  const row = [...(invoice.sheetValues ?? Array(20).fill(''))]
+  row[0] = invoice.fileName ?? invoice.ref
+  row[1] = invoice.fileLink ?? ''
+  row[2] = invoice.date
+  row[3] = invoice.amount
+  row[4] = invoice.status === 'Paga' ? 'Sim' : 'Não'
+  row[5] = invoice.status === 'Paga' ? invoice.paidDate ?? '' : ''
+  row[6] = invoice.proofLink ? googleSheetHyperlink(invoice.proofLink) : ''
+  row[7] = invoice.nif ?? ''
+  row[8] = invoice.supplier
+  row[9] = invoice.documentType ?? ''
+  row[10] = invoice.ref
+  row[11] = invoice.atcud ?? ''
+  row[12] = invoice.base ?? ''
+  row[13] = invoice.iva ?? ''
+  row[14] = userName
+  row[15] = invoice.status === 'Paga' ? userName : ''
+  row[17] = invoice.fileLink ? 'upload' : 'manual'
+  return row
+})
+
 const persistDriveWorkbookRows = async (
   target: DriveWorkbookState,
   invoices: Invoice[],
   userName: string,
 ) => {
   const rows = buildDriveWorkbookRows(invoices, target, userName)
-  const allRows = [...target.prefixRows, target.headers, ...rows]
 
   if (target.sourceType === 'google-sheet') {
+    const proofLinkColumn = target.columnIndexes.proofLink
+    const googleSheetRows = rows.map((row, index) => {
+      const proofLink = invoices[index]?.proofLink
+      if (proofLinkColumn !== undefined && proofLink) {
+        row[proofLinkColumn] = googleSheetHyperlink(proofLink)
+      }
+      return row
+    })
+    const allRows = [...target.prefixRows, target.headers, ...googleSheetRows]
     await updateDriveSpreadsheet(target.fileId, target.sheetName, allRows)
     return
   }
 
   if (!target.workbook) throw new Error('O Excel importado não está disponível para atualização.')
+  const allRows = [...target.prefixRows, target.headers, ...rows]
   const worksheet = XLSX.utils.aoa_to_sheet(allRows)
+  const proofLinkColumn = target.columnIndexes.proofLink
+  if (proofLinkColumn !== undefined) {
+    invoices.forEach((invoice, index) => {
+      if (!invoice.proofLink) return
+      const address = XLSX.utils.encode_cell({
+        r: target.prefixRows.length + index + 1,
+        c: proofLinkColumn,
+      })
+      setXlsxHyperlink(worksheet, address, invoice.proofLink)
+    })
+  }
   target.workbook.Sheets[target.sheetName] = worksheet
   const workbookBytes = XLSX.write(target.workbook, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer
   await updateDriveFile(
@@ -739,7 +791,7 @@ function App() {
       'Valor (€)': invoice.amount,
       'Pago (Sim/Não)': invoice.status === 'Paga' ? 'Sim' : 'Não',
       'Data de pagamento': '',
-      Comprovativo: '',
+      Comprovativo: invoice.proofLink ?? '',
       'NIF emitente': '',
       Fornecedor: invoice.supplier,
       'Tipo de documento': '',
@@ -755,6 +807,11 @@ function App() {
     }))
 
     const worksheet = XLSX.utils.json_to_sheet(rows)
+    visibleInvoices.forEach((invoice, index) => {
+      if (!invoice.proofLink) return
+      const address = XLSX.utils.encode_cell({ r: index + 1, c: 6 })
+      setXlsxHyperlink(worksheet, address, invoice.proofLink)
+    })
     worksheet['!cols'] = Object.keys(rows[0] ?? {}).map((key) => ({ wch: Math.max(key.length + 2, 16) }))
     worksheet['!autofilter'] = { ref: `A1:S${Math.max(rows.length + 1, 1)}` }
 
@@ -804,6 +861,7 @@ function App() {
     const file = event.target.files?.[0]
     if (!file || !selectedInvoice) return
 
+    let proofUploaded = false
     try {
       const workspace = loadWorkspaceConfig()
       if (!workspace) throw new Error('Configura primeiro a estrutura Google.')
@@ -819,9 +877,18 @@ function App() {
         file.type || 'application/octet-stream',
       )
 
-      setInvoices((current) => current.map((invoice) =>
-        invoice.id === selectedInvoice.id ? { ...invoice, proofLink: uploaded.webViewLink } : invoice,
-      ))
+      proofUploaded = true
+      const proofLink = uploaded.webViewLink || `https://drive.google.com/open?id=${uploaded.id}`
+      const updatedInvoices = invoices.map((invoice) =>
+        invoice.id === selectedInvoice.id ? { ...invoice, proofLink } : invoice,
+      )
+      setInvoices(updatedInvoices)
+
+      if (driveWorkbook) {
+        await persistDriveWorkbookRows(driveWorkbook, updatedInvoices, user.name)
+      } else {
+        await saveInvoiceRows(workspace.spreadsheetId, buildWorkspaceSheetRows(updatedInvoices, user.name))
+      }
 
       setActivities((current) => [
         {
@@ -832,9 +899,13 @@ function App() {
         ...current,
       ])
       setWorkspaceError('')
-      setWorkspaceSuccess(`Comprovativo da fatura ${selectedInvoice.ref} enviado para o Drive.`)
+      setWorkspaceSuccess(`Comprovativo da fatura ${selectedInvoice.ref} guardado no Drive e no Excel.`)
     } catch (error) {
-      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível enviar o comprovativo.')
+      console.error('Erro ao guardar o comprovativo:', error)
+      const errorMessage = error instanceof Error ? error.message : 'Não foi possível guardar o comprovativo.'
+      setWorkspaceError(proofUploaded
+        ? `O comprovativo foi carregado para o Drive, mas não foi possível atualizar o Excel. ${errorMessage}`
+        : errorMessage)
     } finally {
       event.target.value = ''
     }
@@ -899,6 +970,10 @@ function App() {
       if (columnIndexes.fileLink === undefined) {
         columnIndexes.fileLink = headers.length
         headers.push('Ficheiro Drive')
+      }
+      if (columnIndexes.proofLink === undefined) {
+        columnIndexes.proofLink = headers.length
+        headers.push('Comprovativo')
       }
 
       const importedInvoices = rows.slice(headerRowIndex + 1).map((row, index): Invoice => {
@@ -965,27 +1040,7 @@ function App() {
         await persistDriveWorkbookRows(driveWorkbook, invoices, user.name)
         setWorkspaceSuccess(`${rows.length} entrada(s) guardada(s) em ${driveWorkbook.fileName}.`)
       } else if (workspace) {
-        const rows = invoices.map((invoice) => {
-          const row = [...(invoice.sheetValues ?? Array(20).fill(''))]
-          row[0] = invoice.fileName ?? invoice.ref
-          row[1] = invoice.fileLink ?? ''
-          row[2] = invoice.date
-          row[3] = invoice.amount
-          row[4] = invoice.status === 'Paga' ? 'Sim' : 'Não'
-          row[5] = invoice.status === 'Paga' ? invoice.paidDate ?? '' : ''
-          row[6] = invoice.proofLink ?? ''
-          row[7] = invoice.nif ?? ''
-          row[8] = invoice.supplier
-          row[9] = invoice.documentType ?? ''
-          row[10] = invoice.ref
-          row[11] = invoice.atcud ?? ''
-          row[12] = invoice.base ?? ''
-          row[13] = invoice.iva ?? ''
-          row[14] = user.name
-          row[15] = invoice.status === 'Paga' ? user.name : ''
-          row[17] = invoice.fileLink ? 'upload' : 'manual'
-          return row
-        })
+        const rows = buildWorkspaceSheetRows(invoices, user.name)
         await saveInvoiceRows(workspace.spreadsheetId, rows)
         setWorkspaceSuccess(`${rows.length} fatura(s) guardada(s) na folha Google.`)
       }
@@ -1359,6 +1414,11 @@ function App() {
                       Abrir ficheiro da fatura no Drive
                     </a>
                   )}
+                  {selectedInvoice.proofLink && (
+                    <a className="invoice-drive-link" href={selectedInvoice.proofLink} target="_blank" rel="noreferrer">
+                      Abrir comprovativo no Drive
+                    </a>
+                  )}
 
                   <dl className="detail-list">
                     <div>
@@ -1377,7 +1437,7 @@ function App() {
 
                   <div className="detail-actions">
                     <label className="secondary-button small-button proof-upload-button">
-                      Comprovativo
+                      {selectedInvoice.proofLink ? 'Substituir comprovativo' : 'Adicionar comprovativo'}
                       <input
                         ref={proofInputRef}
                         type="file"
