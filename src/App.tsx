@@ -83,8 +83,6 @@ const statusOptions: InvoiceStatus[] = ['Pendente', 'Paga', 'Em revisão', 'Dupl
 const allStatusFilters = ['Todas', ...statusOptions] as const
 
 type StatusFilter = typeof allStatusFilters[number]
-type SortKey = 'date' | 'ref' | 'amount' | 'supplier'
-type SortDirection = 'asc' | 'desc'
 
 const formatCurrency = (amount: number) =>
   new Intl.NumberFormat('pt-PT', {
@@ -315,8 +313,6 @@ function App() {
   const [fileReadError, setFileReadError] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('Todas')
-  const [sortKey, setSortKey] = useState<SortKey>('date')
-  const [sortDirection, setSortDirection] = useState<SortDirection>('desc')
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string>('')
   const [activities, setActivities] = useState<Activity[]>([])
   const [workspaceError, setWorkspaceError] = useState('')
@@ -375,21 +371,15 @@ function App() {
     })
 
     return [...filtered].sort((left, right) => {
-      const direction = sortDirection === 'asc' ? 1 : -1
+      const statusOrder = statusOptions.indexOf(left.status) - statusOptions.indexOf(right.status)
+      if (statusOrder !== 0) return statusOrder
 
-      switch (sortKey) {
-        case 'ref':
-          return left.ref.localeCompare(right.ref) * direction
-        case 'amount':
-          return (left.amount - right.amount) * direction
-        case 'supplier':
-          return left.supplier.localeCompare(right.supplier) * direction
-        case 'date':
-        default:
-          return (new Date(left.date).getTime() - new Date(right.date).getTime()) * direction
-      }
+      const nifOrder = (left.nif ?? '').localeCompare(right.nif ?? '', 'pt-PT', { numeric: true })
+      if (nifOrder !== 0) return nifOrder
+
+      return (new Date(right.date).getTime() || 0) - (new Date(left.date).getTime() || 0)
     })
-  }, [invoices, searchTerm, statusFilter, sortKey, sortDirection])
+  }, [invoices, searchTerm, statusFilter])
   const paidValue = useMemo(
     () => invoices.filter((invoice) => invoice.status === 'Paga').reduce((total, invoice) => total + invoice.amount, 0),
     [invoices],
@@ -1040,18 +1030,6 @@ function App() {
     )
   }
 
-  const handleSort = (nextSortKey: SortKey) => {
-    setSortKey((currentKey) => {
-      if (currentKey === nextSortKey) {
-        setSortDirection((currentDirection) => (currentDirection === 'asc' ? 'desc' : 'asc'))
-        return currentKey
-      }
-
-      setSortDirection('desc')
-      return nextSortKey
-    })
-  }
-
   const handleExport = async () => {
     const headers = [
       'Nome',
@@ -1598,26 +1576,10 @@ function App() {
                 <thead>
                   <tr>
                     <th>NIF</th>
-                    <th>
-                      <button type="button" className="sort-button" onClick={() => handleSort('supplier')}>
-                        Nome
-                      </button>
-                    </th>
-                    <th>
-                      <button type="button" className="sort-button" onClick={() => handleSort('ref')}>
-                        N.º da fatura
-                      </button>
-                    </th>
-                    <th>
-                      <button type="button" className="sort-button" onClick={() => handleSort('date')}>
-                        Data
-                      </button>
-                    </th>
-                    <th>
-                      <button type="button" className="sort-button" onClick={() => handleSort('amount')}>
-                        Valor
-                      </button>
-                    </th>
+                    <th>Nome</th>
+                    <th>N.º da fatura</th>
+                    <th>Data</th>
+                    <th>Valor</th>
                     <th>Estado</th>
                   </tr>
                 </thead>

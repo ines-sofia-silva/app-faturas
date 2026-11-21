@@ -6,8 +6,8 @@
 (X) qr code 2 paginas
 (X) duplicado a amarelo
 (X) nif, nome, n fatura, data, valor, estado
-( ) ordenar pelo nome e pelo estado
+(X) ordenar pelo nome e pelo estado
 in the interface and also in the excel can you sort the faturas by status and then by nif and then by emission data
-( ) sheets per month
+(x) sheets per month
 ( ) apagar estrutura, o que acontece as faturas?
 when atualizar estruturas, if structure can not be found then delete from drop down option
