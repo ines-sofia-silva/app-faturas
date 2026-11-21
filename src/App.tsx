@@ -1,11 +1,18 @@
 import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { BrowserQRCodeReader } from '@zxing/browser'
+import { DecodeHintType } from '@zxing/library'
 import * as pdfjsLib from 'pdfjs-dist'
 import * as XLSX from 'xlsx'
 
 import { findDuplicateInvoice } from './lib/invoiceDuplicates'
+import { decodeQrCodesFromCanvas } from './lib/decodeQrCodesFromCanvas'
 import { groupInvoicesByMonth } from './lib/monthlyInvoiceSheets'
-import { hasRequiredInvoiceDetails, parseInvoiceQr, type InvoiceQrFields } from './lib/invoiceQr'
+import {
+  hasRequiredInvoiceDetails,
+  parseInvoiceQr,
+  selectInvoiceQrCandidates,
+  type InvoiceQrFields,
+} from './lib/invoiceQr'
 import { useGoogleAuth } from './lib/googleAuth'
 import {
   appendInvoiceRow,
@@ -329,7 +336,7 @@ function App() {
   const [importingExcel, setImportingExcel] = useState(false)
   const [driveWorkbook, setDriveWorkbook] = useState<DriveWorkbookState | null>(null)
   const [invoiceFiles, setInvoiceFiles] = useState<File[]>([])
-  const [invoiceQrFields, setInvoiceQrFields] = useState<InvoiceQrFields[]>([])
+  const [invoiceQrFields, setInvoiceQrFields] = useState<InvoiceQrFields[][]>([])
   const [manualInvoiceIndexes, setManualInvoiceIndexes] = useState<number[]>([])
   const [supplierLookup, setSupplierLookup] = useState<Record<string, string>>({})
   const [newSuppliers, setNewSuppliers] = useState<Array<{ nif: string; supplier: string }>>([])
@@ -395,36 +402,70 @@ function App() {
     () => invoices.filter((invoice) => invoice.status !== 'Paga').slice(0, 3),
     [invoices],
   )
-  const decodeQrFromPdf = async (file: File): Promise<string> => {
-    const reader = new BrowserQRCodeReader()
+  const decodeQrFromPdf = async (file: File): Promise<string[]> => {
+    const reader = new BrowserQRCodeReader(new Map([[DecodeHintType.TRY_HARDER, true]]))
     const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise
+    const qrCandidates: string[] = []
 
     for (let pageIndex = 1; pageIndex <= pdf.numPages; pageIndex += 1) {
-      const page = await pdf.getPage(pageIndex)
-      const viewport = page.getViewport({ scale: 1.8 })
-      const canvas = document.createElement('canvas')
-      const context = canvas.getContext('2d')
-
-      if (!context) {
-        continue
-      }
-
-      canvas.width = viewport.width
-      canvas.height = viewport.height
-
-      await page.render({ canvas, canvasContext: context, viewport }).promise
-
+      let canvas: HTMLCanvasElement | undefined
+      let cleanupPage: (() => void) | undefined
       try {
-        const result = await reader.decodeFromCanvas(canvas)
-        if (result) {
-          return result.getText()
+        const page = await pdf.getPage(pageIndex)
+        cleanupPage = () => { page.cleanup() }
+        const originalViewport = page.getViewport({ scale: 1 })
+        const scale = Math.min(3, 3000 / Math.max(originalViewport.width, originalViewport.height))
+        const viewport = page.getViewport({ scale })
+        canvas = document.createElement('canvas')
+        const context = canvas.getContext('2d')
+
+        if (!context) {
+          console.warn(`Não foi possível criar o canvas para a página ${pageIndex} do PDF.`)
+          continue
         }
-      } catch {
-        // continue scanning remaining PDF pages
+
+        canvas.width = Math.ceil(viewport.width)
+        canvas.height = Math.ceil(viewport.height)
+        await page.render({ canvas, canvasContext: context, viewport }).promise
+
+        qrCandidates.push(...decodeQrCodesFromCanvas(canvas, reader))
+      } catch (error) {
+        console.warn(`Não foi possível processar a página ${pageIndex} do PDF:`, error)
+      } finally {
+        if (canvas) {
+          canvas.width = 0
+          canvas.height = 0
+        }
+        cleanupPage?.()
       }
     }
 
+    if (qrCandidates.length) return qrCandidates
+
     throw new Error('Nenhum QR válido encontrado no PDF.')
+  }
+
+  const decodeQrFromImage = async (file: File): Promise<string[]> => {
+    const imageUrl = URL.createObjectURL(file)
+    try {
+      const image = new Image()
+      image.src = imageUrl
+      await image.decode()
+
+      const scale = Math.min(3, 3000 / Math.max(image.naturalWidth, image.naturalHeight))
+      const canvas = document.createElement('canvas')
+      const context = canvas.getContext('2d')
+      if (!context) throw new Error('Não foi possível criar o canvas para ler a imagem.')
+
+      canvas.width = Math.ceil(image.naturalWidth * scale)
+      canvas.height = Math.ceil(image.naturalHeight * scale)
+      context.drawImage(image, 0, 0, canvas.width, canvas.height)
+
+      const reader = new BrowserQRCodeReader(new Map([[DecodeHintType.TRY_HARDER, true]]))
+      return decodeQrCodesFromCanvas(canvas, reader)
+    } finally {
+      URL.revokeObjectURL(imageUrl)
+    }
   }
 
   const handleImageUpload = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -445,7 +486,7 @@ function App() {
     setWorkspaceError('')
     event.target.value = ''
 
-    const parsedFields: InvoiceQrFields[] = []
+    const parsedFields: InvoiceQrFields[][] = []
     const qrErrors: string[] = []
     const qrWarnings: string[] = []
 
@@ -453,32 +494,23 @@ function App() {
       for (const file of files) {
         try {
           const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
-          let qrText: string
-
-          if (isPdf) {
-            qrText = await decodeQrFromPdf(file)
-          } else {
-            const imageUrl = URL.createObjectURL(file)
-            try {
-              const result = await new BrowserQRCodeReader().decodeFromImageUrl(imageUrl)
-              qrText = result.getText()
-            } finally {
-              URL.revokeObjectURL(imageUrl)
-            }
-          }
-
-          const result = parseInvoiceQr(qrText)
-          parsedFields.push(result.fields)
-          qrErrors.push(...result.errors.map((message) => `${file.name}: ${message}`))
-          qrWarnings.push(...result.warnings.map((message) => `${file.name}: ${message}`))
+          const qrTexts = isPdf ? await decodeQrFromPdf(file) : await decodeQrFromImage(file)
+          const selectedQrTexts = selectInvoiceQrCandidates(qrTexts)
+          const fileFields = selectedQrTexts.map((qrText) => {
+            const result = parseInvoiceQr(qrText)
+            qrErrors.push(...result.errors.map((message) => `${file.name}: ${message}`))
+            qrWarnings.push(...result.warnings.map((message) => `${file.name}: ${message}`))
+            return result.fields
+          })
+          parsedFields.push(fileFields.length ? fileFields : [{ raw: {} }])
         } catch (error) {
           console.error(`Não foi possível ler o QR de ${file.name}:`, error)
-          parsedFields.push({ raw: {} })
+          parsedFields.push([{ raw: {} }])
         }
       }
 
       const manualIndexes = parsedFields.flatMap((fields, index) =>
-        hasRequiredInvoiceDetails(fields) ? [] : [index],
+        fields.length === 1 && !hasRequiredInvoiceDetails(fields[0]) ? [index] : [],
       )
       setInvoiceQrFields(parsedFields)
       setManualInvoiceIndexes(manualIndexes)
@@ -489,7 +521,7 @@ function App() {
         : '')
 
       const nifs = [...new Set(
-        parsedFields
+        parsedFields.flat()
           .map((fields) => normalizeNif(fields.nif ?? ''))
           .filter((nif) => /^\d{9}$/.test(nif)),
       )]
@@ -578,14 +610,18 @@ function App() {
   ) => {
     setInvoiceQrFields((current) =>
       current.map((fields, fieldsIndex) =>
-        fieldsIndex === index ? { ...fields, [field]: value } : fields,
+        fieldsIndex === index
+          ? fields.map((entry, entryIndex) => entryIndex === 0 ? { ...entry, [field]: value } : entry)
+          : fields,
       ),
     )
     setWorkspaceError('')
   }
 
   const handleManualInvoiceDialogContinue = () => {
-    if (manualInvoiceIndexes.some((index) => !hasRequiredInvoiceDetails(invoiceQrFields[index] ?? { raw: {} }))) {
+    if (manualInvoiceIndexes.some((index) =>
+      !hasRequiredInvoiceDetails(invoiceQrFields[index]?.[0] ?? { raw: {} }),
+    )) {
       setShowManualInvoiceDialog(true)
       setWorkspaceError('Preenche o NIF do fornecedor, o número da fatura e a data de emissão em cada ficheiro.')
       return
@@ -718,13 +754,15 @@ function App() {
       setWorkspaceError('A leitura dos ficheiros ainda não terminou. Tenta novamente.')
       return
     }
-    if (manualInvoiceIndexes.some((index) => !hasRequiredInvoiceDetails(invoiceQrFields[index] ?? { raw: {} }))) {
+    if (manualInvoiceIndexes.some((index) =>
+      !hasRequiredInvoiceDetails(invoiceQrFields[index]?.[0] ?? { raw: {} }),
+    )) {
       setWorkspaceError('Preenche o NIF do fornecedor, o número da fatura e a data de emissão em cada ficheiro.')
       return
     }
 
     const unresolvedNifs = [...new Set(
-      invoiceQrFields
+      invoiceQrFields.flat()
         .map((fields) => normalizeNif(fields.nif ?? ''))
         .filter((nif) => /^\d{9}$/.test(nif) && !supplierLookup[nif]),
     )]
@@ -760,40 +798,69 @@ function App() {
       const invoiceFolderId = await ensureInvoiceFolder(workspace)
 
       for (const [fileIndex, file] of invoiceFiles.entries()) {
-        const fields = invoiceQrFields[fileIndex] ?? { raw: {} }
+        const fieldsForFile = invoiceQrFields[fileIndex]?.length
+          ? invoiceQrFields[fileIndex]
+          : [{ raw: {} }]
         const fileReference = file.name.replace(/\.[^.]+$/, '').trim()
-        const ref = fields.documentNumber?.trim() || fileReference || 'Fatura sem referência'
-        const supplier = supplierLookup[normalizeNif(fields.nif ?? '')] || 'Por identificar'
-        const date = fields.date || new Date().toISOString().slice(0, 10)
-        const amount = fields.amount ?? 0
-        const duplicateMatch = findDuplicateInvoice(nextInvoices, { ref, supplier, date, amount })
-        if (duplicateMatch) {
-          const duplicateReference = duplicateMatch.ref || duplicateMatch.supplier || 'sem referência'
-          const shouldInsert = window.confirm(
-            `Já existe uma fatura semelhante (${duplicateReference}). Queres inseri-la mesmo assim?`,
-          )
-          if (!shouldInsert) {
-            skippedDuplicateFiles.push(file.name)
-            processedFileCount += 1
-            continue
+        const invoicesForDuplicateCheck: Array<Pick<Invoice, 'ref' | 'supplier' | 'date' | 'amount'>> =
+          nextInvoices.map(({ ref, supplier, date, amount }) => ({ ref, supplier, date, amount }))
+        const acceptedCandidates: Array<{
+          fields: InvoiceQrFields
+          ref: string
+          supplier: string
+          date: string
+          amount: number
+          duplicateMatch: ReturnType<typeof findDuplicateInvoice>
+        }> = []
+
+        for (const fields of fieldsForFile) {
+          const ref = fields.documentNumber?.trim() || fileReference || 'Fatura sem referência'
+          const supplier = supplierLookup[normalizeNif(fields.nif ?? '')] || 'Por identificar'
+          const date = fields.date || new Date().toISOString().slice(0, 10)
+          const amount = fields.amount ?? 0
+          const duplicateMatch = findDuplicateInvoice(invoicesForDuplicateCheck, { ref, supplier, date, amount })
+
+          if (duplicateMatch) {
+            const duplicateReference = duplicateMatch.ref || duplicateMatch.supplier || 'sem referência'
+            const shouldInsert = window.confirm(
+              `Já existe uma fatura semelhante (${duplicateReference}). Queres inseri-la mesmo assim?`,
+            )
+            if (!shouldInsert) {
+              skippedDuplicateFiles.push(`${file.name} (${ref})`)
+              continue
+            }
           }
+
+          acceptedCandidates.push({ fields, ref, supplier, date, amount, duplicateMatch })
+          invoicesForDuplicateCheck.push({ ref, supplier, date, amount })
+        }
+
+        if (!acceptedCandidates.length) {
+          processedFileCount += 1
+          continue
         }
 
         const extensionStart = file.name.lastIndexOf('.')
         const extension = extensionStart > 0 ? file.name.slice(extensionStart) : ''
-        const fileName = `${sanitizeFileNamePart(supplier)} - ${sanitizeFileNamePart(ref)} - ${date}${extension}`
+        const firstCandidate = acceptedCandidates[0]
+        const fileName = `${sanitizeFileNamePart(firstCandidate.supplier)} - ${sanitizeFileNamePart(firstCandidate.ref)} - ${firstCandidate.date}${extension}`
         const uploaded = await uploadFileToDrive(
           file,
           fileName,
           invoiceFolderId,
           file.type || 'application/octet-stream',
         )
-        const savedInvoice: Invoice = {
-          id: globalThis.crypto?.randomUUID?.() ?? `INV-${Date.now()}`,
+        uploadedDriveFiles.push({
+          name: uploaded.name,
+          url: uploaded.webViewLink || `https://drive.google.com/open?id=${uploaded.id}`,
+        })
+
+        const fileInvoices = acceptedCandidates.map(({ fields, ref, supplier, date, amount, duplicateMatch }, index) => ({
+          id: globalThis.crypto?.randomUUID?.() ?? `INV-${Date.now()}-${fileIndex}-${index}`,
           ref,
           supplier,
           date,
-          status: duplicateMatch ? 'Duplicada' : 'Pendente',
+          status: duplicateMatch ? 'Duplicada' as const : 'Pendente' as const,
           amount,
           fileName,
           fileLink: uploaded.webViewLink,
@@ -802,44 +869,48 @@ function App() {
           atcud: fields.atcud,
           base: fields.base === undefined ? '' : String(fields.base),
           iva: fields.iva === undefined ? '' : String(fields.iva),
-        }
-        const candidateInvoices = [savedInvoice, ...nextInvoices]
+        }))
 
         if (driveWorkbook) {
+          const candidateInvoices = [...fileInvoices, ...nextInvoices]
           await persistDriveWorkbookRows(driveWorkbook, candidateInvoices, user.name)
+          nextInvoices = candidateInvoices
+          savedInvoices.push(...fileInvoices)
+          acceptedCandidates.forEach(({ duplicateMatch }) => {
+            if (duplicateMatch) insertedDuplicateFiles.push(file.name)
+          })
         } else if (workspace) {
-          await appendInvoiceRow(workspace.spreadsheetId, [
-            fileName,
-            uploaded.webViewLink,
-            date,
-            amount,
-            'Não',
-            '',
-            '',
-            fields.nif ?? '',
-            supplier,
-            fields.documentType ?? '',
-            ref,
-            fields.atcud ?? '',
-            fields.base ?? '',
-            fields.iva ?? '',
-            user.name,
-            '',
-            '',
-            'upload',
-            new Date().toISOString(),
-            'Não',
-          ])
+          for (const [candidateIndex, invoice] of fileInvoices.entries()) {
+            const fields = acceptedCandidates[candidateIndex].fields
+            await appendInvoiceRow(workspace.spreadsheetId, [
+              fileName,
+              uploaded.webViewLink,
+              invoice.date,
+              invoice.amount,
+              'Não',
+              '',
+              '',
+              fields.nif ?? '',
+              invoice.supplier,
+              fields.documentType ?? '',
+              invoice.ref,
+              fields.atcud ?? '',
+              fields.base ?? '',
+              fields.iva ?? '',
+              user.name,
+              '',
+              '',
+              'upload',
+              new Date().toISOString(),
+              'Não',
+            ])
+            nextInvoices = [invoice, ...nextInvoices]
+            savedInvoices.push(invoice)
+            if (acceptedCandidates[candidateIndex].duplicateMatch) insertedDuplicateFiles.push(file.name)
+          }
         }
 
-        nextInvoices = candidateInvoices
-        savedInvoices.push(savedInvoice)
-        if (duplicateMatch) insertedDuplicateFiles.push(file.name)
         processedFileCount += 1
-        uploadedDriveFiles.push({
-          name: uploaded.name,
-          url: uploaded.webViewLink || `https://drive.google.com/open?id=${uploaded.id}`,
-        })
       }
 
       setInvoices(nextInvoices)
@@ -858,7 +929,7 @@ function App() {
         ...current,
       ])
       setWorkspaceSuccess(savedInvoices.length
-        ? `${savedInvoices.length} ficheiro(s) guardado(s) em Faturas/Faturas.`
+        ? `${savedInvoices.length} fatura(s) guardada(s) em Faturas/Faturas.`
         : 'Nenhuma fatura foi inserida.')
     } catch (error) {
       console.error('Erro ao guardar no Google:', error)
@@ -881,7 +952,7 @@ function App() {
       }
       const errorMessage = error instanceof Error ? error.message : 'Não foi possível guardar os ficheiros no Google.'
       setWorkspaceError(savedInvoices.length
-        ? `${savedInvoices.length} de ${invoiceFiles.length} ficheiro(s) foram guardados antes do erro. ${errorMessage}`
+        ? `${savedInvoices.length} fatura(s) foram guardadas antes do erro. ${errorMessage}`
         : errorMessage)
     } finally {
       const duplicateMessages = [
@@ -1903,7 +1974,7 @@ function App() {
             <div className="supplier-modal-fields">
               {manualInvoiceIndexes.map((index) => {
                 const file = invoiceFiles[index]
-                const fields = invoiceQrFields[index]
+                const fields = invoiceQrFields[index]?.[0]
                 if (!file || !fields) return null
 
                 return (
@@ -1962,7 +2033,7 @@ function App() {
                 disabled={
                   isParsingFiles ||
                   manualInvoiceIndexes.some((index) =>
-                    !hasRequiredInvoiceDetails(invoiceQrFields[index] ?? { raw: {} }))
+                    !hasRequiredInvoiceDetails(invoiceQrFields[index]?.[0] ?? { raw: {} }))
                 }
               >
                 Continuar

@@ -222,3 +222,37 @@ export const parseInvoiceQr = (qrText: string): InvoiceQrResult => {
     warnings,
   }
 }
+
+export const selectBestInvoiceQr = (qrTexts: string[]) => {
+  let bestQrText: string | undefined
+  let bestScore = -1
+
+  for (const qrText of qrTexts) {
+    const fields = parseInvoiceQr(qrText).fields
+    if (hasRequiredInvoiceDetails(fields)) return qrText
+
+    const score = [
+      /^\d{9}$/.test(String(fields.nif ?? '').replace(/\D/g, '')),
+      Boolean(fields.documentNumber?.trim()),
+      Boolean(fields.date),
+    ].filter(Boolean).length
+
+    if (score > bestScore) {
+      bestQrText = qrText
+      bestScore = score
+    }
+  }
+
+  return bestQrText
+}
+
+export const selectInvoiceQrCandidates = (qrTexts: string[]) => {
+  const validCandidates = qrTexts.filter((qrText) =>
+    hasRequiredInvoiceDetails(parseInvoiceQr(qrText).fields),
+  )
+
+  if (validCandidates.length) return validCandidates
+
+  const bestCandidate = selectBestInvoiceQr(qrTexts)
+  return bestCandidate ? [bestCandidate] : []
+}

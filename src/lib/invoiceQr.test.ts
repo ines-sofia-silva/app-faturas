@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
-import { hasRequiredInvoiceDetails, parseInvoiceQr } from './invoiceQr'
+import {
+  hasRequiredInvoiceDetails,
+  parseInvoiceQr,
+  selectBestInvoiceQr,
+  selectInvoiceQrCandidates,
+} from './invoiceQr'
 
 describe('parseInvoiceQr', () => {
   it('reads a valid invoice QR and validates the total against base + IVA', () => {
@@ -65,5 +70,34 @@ describe('hasRequiredInvoiceDetails', () => {
       documentNumber: 'INV-104',
       date: '',
     })).toBe(false)
+  })
+})
+
+describe('selectBestInvoiceQr', () => {
+  it('prefers an invoice QR with required details over an unrelated earlier QR', () => {
+    const unrelatedQr = 'URL:https://example.com'
+    const invoiceQr = 'F:06/01/2026*A:123456789*G:INV-104'
+
+    expect(selectBestInvoiceQr([unrelatedQr, invoiceQr])).toBe(invoiceQr)
+  })
+})
+
+describe('selectInvoiceQrCandidates', () => {
+  it('keeps every valid invoice QR and ignores unrelated codes', () => {
+    const firstInvoiceQr = 'F:06/01/2026*A:123456789*G:INV-104'
+    const secondInvoiceQr = 'F:07/01/2026*A:987654321*G:INV-105'
+
+    expect(selectInvoiceQrCandidates([
+      'URL:https://example.com',
+      firstInvoiceQr,
+      'A:123456789*G:INV-106',
+      secondInvoiceQr,
+    ])).toEqual([firstInvoiceQr, secondInvoiceQr])
+  })
+
+  it('keeps one best partial QR when there are no complete invoices', () => {
+    const partialQr = 'A:123456789*G:INV-104'
+
+    expect(selectInvoiceQrCandidates(['URL:https://example.com', partialQr])).toEqual([partialQr])
   })
 })
