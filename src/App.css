@@ -320,8 +320,8 @@ td {
 }
 
 .status-badge.pendente {
-  background: #dbeafe;
-  color: #1d4ed8;
+  background: #fee2e2;
+  color: #991b1b;
 }
 
 .status-badge.em-revisão {
@@ -330,8 +330,8 @@ td {
 }
 
 .status-badge.duplicada {
-  background: #fee2e2;
-  color: #991b1b;
+  background: #fef08a;
+  color: #854d0e;
 }
 
 .payment-panel,
@@ -715,7 +715,7 @@ td {
 }
 
 .status-row-pendente {
-  background: rgba(219, 234, 254, 0.7);
+  background: rgba(254, 226, 226, 0.7);
 }
 
 .status-row-em-revisão {
@@ -723,7 +723,17 @@ td {
 }
 
 .status-row-duplicada {
-  background: rgba(254, 226, 226, 0.7);
+  background: rgba(254, 240, 138, 0.55);
+}
+
+.status-row-pendente .inline-edit-input,
+.status-row-pendente .status-select {
+  background: rgba(254, 226, 226, 0.55);
+}
+
+.status-row-duplicada .inline-edit-input,
+.status-row-duplicada .status-select {
+  background: rgba(254, 240, 138, 0.45);
 }
 
 .selected-row {
