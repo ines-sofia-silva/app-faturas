@@ -697,7 +697,9 @@ function App() {
     let nextInvoices = [...invoices]
     const savedInvoices: Invoice[] = []
     const uploadedDriveFiles: { name: string; url: string }[] = []
-    const duplicateFiles: string[] = []
+    const insertedDuplicateFiles: string[] = []
+    const skippedDuplicateFiles: string[] = []
+    let processedFileCount = 0
 
     try {
       const workspace = loadWorkspaceConfig()
@@ -715,7 +717,17 @@ function App() {
         const date = fields.date || new Date().toISOString().slice(0, 10)
         const amount = fields.amount ?? 0
         const duplicateMatch = findDuplicateInvoice(nextInvoices, { ref, supplier, date, amount })
-        if (duplicateMatch) duplicateFiles.push(file.name)
+        if (duplicateMatch) {
+          const duplicateReference = duplicateMatch.ref || duplicateMatch.supplier || 'sem referência'
+          const shouldInsert = window.confirm(
+            `Já existe uma fatura semelhante (${duplicateReference}). Queres inseri-la mesmo assim?`,
+          )
+          if (!shouldInsert) {
+            skippedDuplicateFiles.push(file.name)
+            processedFileCount += 1
+            continue
+          }
+        }
 
         const extensionStart = file.name.lastIndexOf('.')
         const extension = extensionStart > 0 ? file.name.slice(extensionStart) : ''
@@ -772,6 +784,8 @@ function App() {
 
         nextInvoices = candidateInvoices
         savedInvoices.push(savedInvoice)
+        if (duplicateMatch) insertedDuplicateFiles.push(file.name)
+        processedFileCount += 1
         uploadedDriveFiles.push({
           name: uploaded.name,
           url: uploaded.webViewLink || `https://drive.google.com/open?id=${uploaded.id}`,
@@ -791,12 +805,14 @@ function App() {
         })),
         ...current,
       ])
-      setWorkspaceSuccess(`${savedInvoices.length} ficheiro(s) guardado(s) em Faturas/Faturas.`)
+      setWorkspaceSuccess(savedInvoices.length
+        ? `${savedInvoices.length} ficheiro(s) guardado(s) em Faturas/Faturas.`
+        : 'Nenhuma fatura foi inserida.')
     } catch (error) {
       console.error('Erro ao guardar no Google:', error)
       setInvoices(nextInvoices)
-      setInvoiceFiles(invoiceFiles.slice(savedInvoices.length))
-      setInvoiceQrFields(invoiceQrFields.slice(savedInvoices.length))
+      setInvoiceFiles(invoiceFiles.slice(processedFileCount))
+      setInvoiceQrFields(invoiceQrFields.slice(processedFileCount))
       if (savedInvoices.length) {
         setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
         setActivities((current) => [
@@ -813,11 +829,11 @@ function App() {
         ? `${savedInvoices.length} de ${invoiceFiles.length} ficheiro(s) foram guardados antes do erro. ${errorMessage}`
         : errorMessage)
     } finally {
-      if (duplicateFiles.length) {
-        setDuplicateWarning(`Faturas duplicadas: ${duplicateFiles.join(', ')}`)
-      } else {
-        setDuplicateWarning('')
-      }
+      const duplicateMessages = [
+        insertedDuplicateFiles.length && `Inseridas como duplicadas: ${insertedDuplicateFiles.join(', ')}`,
+        skippedDuplicateFiles.length && `Ignoradas: ${skippedDuplicateFiles.join(', ')}`,
+      ].filter(Boolean)
+      setDuplicateWarning(duplicateMessages.join('. '))
       setSavingToGoogle(false)
     }
   }
