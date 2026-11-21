@@ -16,6 +16,13 @@ export type InvoiceQrResult = {
   warnings: string[]
 }
 
+export const hasRequiredInvoiceDetails = (
+  fields: Pick<InvoiceQrFields, 'nif' | 'documentNumber' | 'date'>,
+) =>
+  /^\d{9}$/.test(String(fields.nif ?? '').replace(/\D/g, '')) &&
+  Boolean(fields.documentNumber?.trim()) &&
+  Boolean(fields.date)
+
 const normalizeKey = (key: string) => key.trim().toUpperCase()
 
 const toNumber = (value: string) => {

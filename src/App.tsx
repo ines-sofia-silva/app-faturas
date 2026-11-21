@@ -5,7 +5,7 @@ import * as XLSX from 'xlsx'
 
 import { findDuplicateInvoice } from './lib/invoiceDuplicates'
 import { groupInvoicesByMonth } from './lib/monthlyInvoiceSheets'
-import { parseInvoiceQr, type InvoiceQrFields } from './lib/invoiceQr'
+import { hasRequiredInvoiceDetails, parseInvoiceQr, type InvoiceQrFields } from './lib/invoiceQr'
 import { useGoogleAuth } from './lib/googleAuth'
 import {
   appendInvoiceRow,
@@ -319,6 +319,7 @@ function App() {
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState(() => loadWorkspaceConfig()?.id ?? '')
   const [newWorkspaceName, setNewWorkspaceName] = useState('')
   const [showCreateWorkspaceDialog, setShowCreateWorkspaceDialog] = useState(false)
+  const [showManualInvoiceDialog, setShowManualInvoiceDialog] = useState(false)
   const [workspaceReady, setWorkspaceReady] = useState(() => Boolean(loadWorkspaceConfig()))
   const [workspaceLoading, setWorkspaceLoading] = useState(false)
   const [refreshingWorkspaces, setRefreshingWorkspaces] = useState(false)
@@ -329,6 +330,7 @@ function App() {
   const [driveWorkbook, setDriveWorkbook] = useState<DriveWorkbookState | null>(null)
   const [invoiceFiles, setInvoiceFiles] = useState<File[]>([])
   const [invoiceQrFields, setInvoiceQrFields] = useState<InvoiceQrFields[]>([])
+  const [manualInvoiceIndexes, setManualInvoiceIndexes] = useState<number[]>([])
   const [supplierLookup, setSupplierLookup] = useState<Record<string, string>>({})
   const [newSuppliers, setNewSuppliers] = useState<Array<{ nif: string; supplier: string }>>([])
   const [supplierLookupError, setSupplierLookupError] = useState('')
@@ -431,6 +433,8 @@ function App() {
 
     setInvoiceFiles(files)
     setInvoiceQrFields([])
+    setManualInvoiceIndexes([])
+    setShowManualInvoiceDialog(false)
     setSupplierLookup({})
     setNewSuppliers([])
     setSupplierLookupError('')
@@ -444,7 +448,6 @@ function App() {
     const parsedFields: InvoiceQrFields[] = []
     const qrErrors: string[] = []
     const qrWarnings: string[] = []
-    const unreadableFiles: string[] = []
 
     try {
       for (const file of files) {
@@ -471,48 +474,48 @@ function App() {
         } catch (error) {
           console.error(`Não foi possível ler o QR de ${file.name}:`, error)
           parsedFields.push({ raw: {} })
-          unreadableFiles.push(file.name)
         }
       }
 
-      setInvoiceQrFields(parsedFields)
-      setQrValidation({ errors: qrErrors, warnings: qrWarnings })
-      setFileReadError(
-        unreadableFiles.length
-          ? `Não foi possível ler QR nestes ficheiros; serão enviados sem dados automáticos: ${unreadableFiles.join(', ')}`
-          : '',
+      const manualIndexes = parsedFields.flatMap((fields, index) =>
+        hasRequiredInvoiceDetails(fields) ? [] : [index],
       )
+      setInvoiceQrFields(parsedFields)
+      setManualInvoiceIndexes(manualIndexes)
+      setShowManualInvoiceDialog(manualIndexes.length > 0)
+      setQrValidation({ errors: qrErrors, warnings: qrWarnings })
+      setFileReadError(manualIndexes.length
+        ? 'Não foi possível ler todos os dados necessários por QR. Completa-os na janela que abriu.'
+        : '')
 
       const nifs = [...new Set(
         parsedFields
           .map((fields) => normalizeNif(fields.nif ?? ''))
           .filter((nif) => /^\d{9}$/.test(nif)),
       )]
-      if (nifs.length) {
-        const knownSuppliers: Record<string, string> = {}
-        const workspace = loadWorkspaceConfig()
+      const knownSuppliers: Record<string, string> = {}
+      const workspace = loadWorkspaceConfig()
 
-        if (workspace) {
-          const supplierRows = await loadSupplierRows(workspace.spreadsheetId)
-          for (const supplier of supplierRows) {
-            knownSuppliers[normalizeNif(supplier.nif)] = supplier.supplier
-          }
+      if (workspace) {
+        const supplierRows = await loadSupplierRows(workspace.spreadsheetId)
+        for (const supplier of supplierRows) {
+          knownSuppliers[normalizeNif(supplier.nif)] = supplier.supplier
         }
+      }
 
-        for (const invoice of invoices) {
-          const nifKey = invoice.nif ? normalizeNif(invoice.nif) : ''
-          if (nifKey && invoice.supplier && !knownSuppliers[nifKey]) {
-            knownSuppliers[nifKey] = invoice.supplier
-          }
+      for (const invoice of invoices) {
+        const nifKey = invoice.nif ? normalizeNif(invoice.nif) : ''
+        if (nifKey && invoice.supplier && !knownSuppliers[nifKey]) {
+          knownSuppliers[nifKey] = invoice.supplier
         }
+      }
 
-        setSupplierLookup(knownSuppliers)
-        const missingNifs = nifs.filter((nif) => !knownSuppliers[nif])
-        if (missingNifs.length && !workspace) {
-          setSupplierLookupError('Configura o Google Workspace para adicionar novos fornecedores à lista.')
-        } else {
-          setNewSuppliers(missingNifs.map((nif) => ({ nif, supplier: '' })))
-        }
+      setSupplierLookup(knownSuppliers)
+      const missingNifs = nifs.filter((nif) => !knownSuppliers[nif])
+      if (missingNifs.length && !workspace) {
+        setSupplierLookupError('Configura o Google Workspace para adicionar novos fornecedores à lista.')
+      } else {
+        setNewSuppliers(missingNifs.map((nif) => ({ nif, supplier: '' })))
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Não foi possível carregar a lista de fornecedores.'
@@ -558,11 +561,37 @@ function App() {
   const handleCancelSupplierEntry = () => {
     setInvoiceFiles([])
     setInvoiceQrFields([])
+    setManualInvoiceIndexes([])
+    setShowManualInvoiceDialog(false)
     setSupplierLookup({})
     setNewSuppliers([])
     setSupplierLookupError('')
     setQrValidation({ errors: [], warnings: [] })
     setFileReadError('')
+    setWorkspaceError('')
+  }
+
+  const updateManualInvoiceField = (
+    index: number,
+    field: 'nif' | 'documentNumber' | 'date',
+    value: string,
+  ) => {
+    setInvoiceQrFields((current) =>
+      current.map((fields, fieldsIndex) =>
+        fieldsIndex === index ? { ...fields, [field]: value } : fields,
+      ),
+    )
+    setWorkspaceError('')
+  }
+
+  const handleManualInvoiceDialogContinue = () => {
+    if (manualInvoiceIndexes.some((index) => !hasRequiredInvoiceDetails(invoiceQrFields[index] ?? { raw: {} }))) {
+      setShowManualInvoiceDialog(true)
+      setWorkspaceError('Preenche o NIF do fornecedor, o número da fatura e a data de emissão em cada ficheiro.')
+      return
+    }
+
+    setShowManualInvoiceDialog(false)
     setWorkspaceError('')
   }
 
@@ -689,6 +718,27 @@ function App() {
       setWorkspaceError('A leitura dos ficheiros ainda não terminou. Tenta novamente.')
       return
     }
+    if (manualInvoiceIndexes.some((index) => !hasRequiredInvoiceDetails(invoiceQrFields[index] ?? { raw: {} }))) {
+      setWorkspaceError('Preenche o NIF do fornecedor, o número da fatura e a data de emissão em cada ficheiro.')
+      return
+    }
+
+    const unresolvedNifs = [...new Set(
+      invoiceQrFields
+        .map((fields) => normalizeNif(fields.nif ?? ''))
+        .filter((nif) => /^\d{9}$/.test(nif) && !supplierLookup[nif]),
+    )]
+    if (unresolvedNifs.length) {
+      const workspace = loadWorkspaceConfig()
+      if (!workspace) {
+        const message = 'Configura o Google Workspace para adicionar novos fornecedores à lista.'
+        setSupplierLookupError(message)
+        setWorkspaceError(message)
+        return
+      }
+      setNewSuppliers(unresolvedNifs.map((nif) => ({ nif, supplier: '' })))
+      return
+    }
 
     setSavingToGoogle(true)
     setWorkspaceError('')
@@ -795,6 +845,8 @@ function App() {
       setInvoices(nextInvoices)
       setInvoiceFiles([])
       setInvoiceQrFields([])
+      setManualInvoiceIndexes([])
+      setShowManualInvoiceDialog(false)
       setSupplierLookup({})
       setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
       setActivities((current) => [
@@ -813,6 +865,9 @@ function App() {
       setInvoices(nextInvoices)
       setInvoiceFiles(invoiceFiles.slice(processedFileCount))
       setInvoiceQrFields(invoiceQrFields.slice(processedFileCount))
+      setManualInvoiceIndexes((current) =>
+        current.filter((index) => index >= processedFileCount).map((index) => index - processedFileCount),
+      )
       if (savedInvoices.length) {
         setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
         setActivities((current) => [
@@ -890,7 +945,7 @@ function App() {
 
   const updateInvoiceField = (
     id: string,
-    field: 'ref' | 'supplier' | 'date' | 'status' | 'amount',
+    field: 'nif' | 'ref' | 'supplier' | 'date' | 'status' | 'amount',
     value: string | InvoiceStatus | number,
   ) => {
     setInvoices((current) =>
@@ -1030,6 +1085,8 @@ function App() {
     setStatusFilter('Todas')
     setInvoiceFiles([])
     setInvoiceQrFields([])
+    setManualInvoiceIndexes([])
+    setShowManualInvoiceDialog(false)
     setSupplierLookup({})
     setNewSuppliers([])
     setSupplierLookupError('')
@@ -1084,6 +1141,8 @@ function App() {
       setStatusFilter('Todas')
       setInvoiceFiles([])
       setInvoiceQrFields([])
+      setManualInvoiceIndexes([])
+      setShowManualInvoiceDialog(false)
       setSupplierLookup({})
       setNewSuppliers([])
       setSupplierLookupError('')
@@ -1463,126 +1522,143 @@ function App() {
               </div>
             </div>
 
-            <table>
-              <thead>
-                <tr>
-                  <th>
-                    <button type="button" className="sort-button" onClick={() => handleSort('ref')}>
-                      Referência
-                    </button>
-                  </th>
-                  <th>
-                    <button type="button" className="sort-button" onClick={() => handleSort('supplier')}>
-                      Fornecedor
-                    </button>
-                  </th>
-                  <th>
-                    <button type="button" className="sort-button" onClick={() => handleSort('date')}>
-                      Data
-                    </button>
-                  </th>
-                  <th>Status</th>
-                  <th>
-                    <button type="button" className="sort-button" onClick={() => handleSort('amount')}>
-                      Total
-                    </button>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleInvoices.length === 0 ? (
+            <div className="invoice-table-scroll">
+              <table className="invoice-table">
+                <thead>
                   <tr>
-                    <td colSpan={5} className="empty-state">
-                      Nenhuma fatura encontrada com estes critérios.
-                    </td>
+                    <th>NIF</th>
+                    <th>
+                      <button type="button" className="sort-button" onClick={() => handleSort('supplier')}>
+                        Nome
+                      </button>
+                    </th>
+                    <th>
+                      <button type="button" className="sort-button" onClick={() => handleSort('ref')}>
+                        N.º da fatura
+                      </button>
+                    </th>
+                    <th>
+                      <button type="button" className="sort-button" onClick={() => handleSort('date')}>
+                        Data
+                      </button>
+                    </th>
+                    <th>
+                      <button type="button" className="sort-button" onClick={() => handleSort('amount')}>
+                        Valor
+                      </button>
+                    </th>
+                    <th>Estado</th>
                   </tr>
-                ) : (
-                  visibleInvoices.map((invoice) => (
-                    <tr
-                      key={invoice.id}
-                      className={[
-                        selectedInvoice?.id === invoice.id ? 'selected-row' : '',
-                        `status-row-${getStatusClassName(invoice.status)}`,
-                      ]
-                        .filter(Boolean)
-                        .join(' ')}
-                      onClick={() => setSelectedInvoiceId(invoice.id)}
-                    >
-                      <td>
-                        <input
-                          className="inline-edit-input"
-                          type="text"
-                          value={invoice.ref}
-                          onClick={(event) => event.stopPropagation()}
-                          onChange={(event) => updateInvoiceField(invoice.id, 'ref', event.target.value)}
-                        />
-                      </td>
-                      <td>
-                        <input
-                          className="inline-edit-input"
-                          type="text"
-                          value={invoice.supplier}
-                          onClick={(event) => event.stopPropagation()}
-                          onChange={(event) => updateInvoiceField(invoice.id, 'supplier', event.target.value)}
-                        />
-                      </td>
-                      <td>
-                        <input
-                          className="inline-edit-input"
-                          type="date"
-                          value={invoice.date}
-                          onClick={(event) => event.stopPropagation()}
-                          onChange={(event) => updateInvoiceField(invoice.id, 'date', event.target.value)}
-                        />
-                      </td>
-                      <td>
-                        <select
-                          className="status-select"
-                          value={invoice.status}
-                          onClick={(event) => event.stopPropagation()}
-                          onChange={(event) => {
-                            const nextStatus = event.target.value as InvoiceStatus
-                            updateInvoiceField(invoice.id, 'status', nextStatus)
-                            handleStatusChange(invoice.id, nextStatus)
-                          }}
-                          aria-label={`Alterar status da fatura ${invoice.ref}`}
-                        >
-                          {statusOptions.map((status) => (
-                            <option key={status} value={status}>
-                              {status}
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td>
-                        <div className="amount-actions">
-                          <input
-                            className="inline-edit-input amount-input"
-                            type="number"
-                            min="0.01"
-                            step="0.01"
-                            value={invoice.amount}
-                            onClick={(event) => event.stopPropagation()}
-                            onChange={(event) => updateInvoiceField(invoice.id, 'amount', Number(event.target.value))}
-                          />
-                          <button
-                            type="button"
-                            className="delete-button"
-                            onClick={(event) => {
-                              event.stopPropagation()
-                              handleDeleteInvoice(invoice.id)
-                            }}
-                            aria-label={`Remover fatura ${invoice.ref}`}
-                          >
-                            ×
-                          </button>
-                        </div>
+                </thead>
+                <tbody>
+                  {visibleInvoices.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="empty-state">
+                        Nenhuma fatura encontrada com estes critérios.
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    visibleInvoices.map((invoice) => (
+                      <tr
+                        key={invoice.id}
+                        className={[
+                          selectedInvoice?.id === invoice.id ? 'selected-row' : '',
+                          `status-row-${getStatusClassName(invoice.status)}`,
+                        ]
+                          .filter(Boolean)
+                          .join(' ')}
+                        onClick={() => setSelectedInvoiceId(invoice.id)}
+                      >
+                        <td>
+                          <input
+                            className="inline-edit-input"
+                            type="text"
+                            value={invoice.nif ?? ''}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={(event) => updateInvoiceField(invoice.id, 'nif', event.target.value)}
+                            aria-label={`NIF do fornecedor ${invoice.supplier}`}
+                          />
+                        </td>
+                        <td>
+                          <input
+                            className="inline-edit-input"
+                            type="text"
+                            value={invoice.supplier}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={(event) => updateInvoiceField(invoice.id, 'supplier', event.target.value)}
+                            aria-label={`Nome do fornecedor da fatura ${invoice.ref}`}
+                          />
+                        </td>
+                        <td>
+                          <input
+                            className="inline-edit-input"
+                            type="text"
+                            value={invoice.ref}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={(event) => updateInvoiceField(invoice.id, 'ref', event.target.value)}
+                            aria-label="Número da fatura"
+                          />
+                        </td>
+                        <td>
+                          <input
+                            className="inline-edit-input"
+                            type="date"
+                            value={invoice.date}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={(event) => updateInvoiceField(invoice.id, 'date', event.target.value)}
+                            aria-label={`Data de emissão da fatura ${invoice.ref}`}
+                          />
+                        </td>
+                        <td>
+                          <div className="amount-actions">
+                            <input
+                              className="inline-edit-input amount-input"
+                              type="number"
+                              min="0.01"
+                              step="0.01"
+                              value={invoice.amount}
+                              onClick={(event) => event.stopPropagation()}
+                              onChange={(event) => updateInvoiceField(invoice.id, 'amount', Number(event.target.value))}
+                              aria-label={`Valor da fatura ${invoice.ref}`}
+                            />
+                            <button
+                              type="button"
+                              className="delete-button"
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                handleDeleteInvoice(invoice.id)
+                              }}
+                              aria-label={`Remover fatura ${invoice.ref}`}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </td>
+                        <td>
+                          <select
+                            className="status-select"
+                            value={invoice.status}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={(event) => {
+                              const nextStatus = event.target.value as InvoiceStatus
+                              updateInvoiceField(invoice.id, 'status', nextStatus)
+                              handleStatusChange(invoice.id, nextStatus)
+                            }}
+                            aria-label={`Alterar estado da fatura ${invoice.ref}`}
+                          >
+                            {statusOptions.map((status) => (
+                              <option key={status} value={status}>
+                                {status}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </article>
 
           <article className="panel panel-side">
@@ -1818,7 +1894,84 @@ function App() {
           </article>
         </section>
       </main>
-      {newSuppliers.length > 0 && (
+      {showManualInvoiceDialog && (
+        <div className="supplier-modal-backdrop">
+          <section className="supplier-modal" role="dialog" aria-modal="true" aria-labelledby="manual-invoice-modal-title">
+            <p className="eyebrow">Leitura do QR</p>
+            <h2 id="manual-invoice-modal-title">Completar dados da fatura</h2>
+            <p>Preenche o NIF do fornecedor, o número da fatura e a data de emissão para cada ficheiro indicado.</p>
+            <div className="supplier-modal-fields">
+              {manualInvoiceIndexes.map((index) => {
+                const file = invoiceFiles[index]
+                const fields = invoiceQrFields[index]
+                if (!file || !fields) return null
+
+                return (
+                  <div key={`${file.name}-${index}`} className="manual-invoice-entry">
+                    <strong>{file.name}</strong>
+                    <label className="field">
+                      <span>NIF do fornecedor</span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={9}
+                        required
+                        value={normalizeNif(fields.nif ?? '')}
+                        onChange={(event) =>
+                          updateManualInvoiceField(index, 'nif', event.target.value.replace(/\D/g, '').slice(0, 9))}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>N.º da fatura</span>
+                      <input
+                        type="text"
+                        required
+                        value={fields.documentNumber ?? ''}
+                        onChange={(event) =>
+                          updateManualInvoiceField(index, 'documentNumber', event.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Data de emissão</span>
+                      <input
+                        type="date"
+                        required
+                        value={fields.date ?? ''}
+                        onChange={(event) =>
+                          updateManualInvoiceField(index, 'date', event.target.value)}
+                      />
+                    </label>
+                  </div>
+                )
+              })}
+            </div>
+            {workspaceError && <div className="warning-banner">{workspaceError}</div>}
+            <div className="supplier-modal-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleCancelSupplierEntry}
+                disabled={isParsingFiles}
+              >
+                Cancelar envio
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={handleManualInvoiceDialogContinue}
+                disabled={
+                  isParsingFiles ||
+                  manualInvoiceIndexes.some((index) =>
+                    !hasRequiredInvoiceDetails(invoiceQrFields[index] ?? { raw: {} }))
+                }
+              >
+                Continuar
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+      {newSuppliers.length > 0 && !showManualInvoiceDialog && (
         <div className="supplier-modal-backdrop">
           <section className="supplier-modal" role="dialog" aria-modal="true" aria-labelledby="supplier-modal-title">
             <p className="eyebrow">Novo fornecedor</p>

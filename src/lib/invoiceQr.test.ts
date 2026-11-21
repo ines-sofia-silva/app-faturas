@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { parseInvoiceQr } from './invoiceQr'
+import { hasRequiredInvoiceDetails, parseInvoiceQr } from './invoiceQr'
 
 describe('parseInvoiceQr', () => {
   it('reads a valid invoice QR and validates the total against base + IVA', () => {
@@ -40,5 +40,30 @@ describe('parseInvoiceQr', () => {
 
     expect(result.errors.length).toBeGreaterThan(0)
     expect(result.fields.date).toBeUndefined()
+  })
+})
+
+describe('hasRequiredInvoiceDetails', () => {
+  it('requires a valid NIF, invoice number and issue date', () => {
+    expect(hasRequiredInvoiceDetails({
+      nif: '123 456 789',
+      documentNumber: 'INV-104',
+      date: '2026-01-06',
+    })).toBe(true)
+    expect(hasRequiredInvoiceDetails({
+      nif: '12345678',
+      documentNumber: 'INV-104',
+      date: '2026-01-06',
+    })).toBe(false)
+    expect(hasRequiredInvoiceDetails({
+      nif: '123456789',
+      documentNumber: '',
+      date: '2026-01-06',
+    })).toBe(false)
+    expect(hasRequiredInvoiceDetails({
+      nif: '123456789',
+      documentNumber: 'INV-104',
+      date: '',
+    })).toBe(false)
   })
 })
