@@ -32,6 +32,27 @@ const invoiceHeaders = [
 
 const supplierHeaders = ['NIF', 'Fornecedor']
 
+const encodeSheetRange = (sheetName: string, range: string) =>
+  encodeURIComponent(`'${sheetName.replace(/'/g, "''")}'!${range}`)
+
+const getSpreadsheetSheetName = async (
+  accessToken: string,
+  spreadsheetId: string,
+  preferredName: string,
+  fallbackIndex: number,
+) => {
+  const metadata = await googleFetch(
+    accessToken,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties.title`,
+  ) as { sheets?: Array<{ properties?: { title?: string } }> }
+  const sheets = metadata.sheets ?? []
+  const sheetName = sheets.find((sheet) => sheet.properties?.title === preferredName)?.properties?.title
+    ?? sheets[fallbackIndex]?.properties?.title
+
+  if (!sheetName) throw new Error(`Não encontrei a folha "${preferredName}" na estrutura Google.`)
+  return sheetName
+}
+
 const isWorkspaceConfig = (value: unknown): value is GoogleWorkspaceConfig => {
   if (!value || typeof value !== 'object') return false
   const config = value as Record<string, unknown>
@@ -634,9 +655,10 @@ export const uploadFileToDrive = async (
 
 export const appendInvoiceRow = async (spreadsheetId: string, values: unknown[]): Promise<void> => {
   const accessToken = await requestGoogleAccessToken()
+  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Faturas', 0)
   await googleFetch(
     accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Faturas!A:A:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A:A')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
     {
       method: 'POST',
       body: JSON.stringify({ majorDimension: 'ROWS', values: [values] }),
@@ -646,18 +668,20 @@ export const appendInvoiceRow = async (spreadsheetId: string, values: unknown[])
 
 export const loadInvoiceRows = async (spreadsheetId: string): Promise<unknown[][]> => {
   const accessToken = await requestGoogleAccessToken()
+  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Faturas', 0)
   const data = await googleFetch(
     accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Faturas!A2:T10000`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A2:T10000')}`,
   ) as { values?: unknown[][] }
   return data.values ?? []
 }
 
 export const loadSupplierRows = async (spreadsheetId: string): Promise<Array<{ nif: string; supplier: string }>> => {
   const accessToken = await requestGoogleAccessToken()
+  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Fornecedores', 1)
   const data = await googleFetch(
     accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/Fornecedores!A2:B10000`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A2:B10000')}`,
   ) as { values?: unknown[][] }
 
   return (data.values ?? [])
@@ -672,9 +696,10 @@ export const appendSupplierRows = async (
   if (!suppliers.length) return
 
   const accessToken = await requestGoogleAccessToken()
+  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Fornecedores', 1)
   await googleFetch(
     accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/Fornecedores!A:B:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A:B')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
     {
       method: 'POST',
       body: JSON.stringify({
@@ -687,12 +712,13 @@ export const appendSupplierRows = async (
 
 export const saveInvoiceRows = async (spreadsheetId: string, rows: unknown[][]): Promise<void> => {
   const accessToken = await requestGoogleAccessToken()
+  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Faturas', 0)
   await googleFetch(
     accessToken,
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchClear`,
     {
       method: 'POST',
-      body: JSON.stringify({ ranges: ['Faturas!A2:T10000'] }),
+      body: JSON.stringify({ ranges: [`'${sheetName.replace(/'/g, "''")}'!A2:T10000`] }),
     },
   )
 
@@ -700,7 +726,7 @@ export const saveInvoiceRows = async (spreadsheetId: string, rows: unknown[][]):
 
   await googleFetch(
     accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Faturas!A2:T10000?valueInputOption=USER_ENTERED`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A2:T10000')}?valueInputOption=USER_ENTERED`,
     {
       method: 'PUT',
       body: JSON.stringify({ majorDimension: 'ROWS', values: rows }),

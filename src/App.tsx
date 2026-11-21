@@ -4,6 +4,7 @@ import * as pdfjsLib from 'pdfjs-dist'
 import * as XLSX from 'xlsx'
 
 import { findDuplicateInvoice } from './lib/invoiceDuplicates'
+import { groupInvoicesByMonth } from './lib/monthlyInvoiceSheets'
 import { parseInvoiceQr, type InvoiceQrFields } from './lib/invoiceQr'
 import { useGoogleAuth } from './lib/googleAuth'
 import {
@@ -910,39 +911,65 @@ function App() {
   }
 
   const handleExport = async () => {
-    const rows = visibleInvoices.map((invoice) => ({
-      Nome: invoice.ref,
-      Ficheiro: '',
-      Data: invoice.date,
-      'Valor (€)': invoice.amount,
-      'Pago (Sim/Não)': invoice.status === 'Paga' ? 'Sim' : 'Não',
-      'Data de pagamento': '',
-      Comprovativo: invoice.proofLink ?? '',
-      'NIF emitente': '',
-      Fornecedor: invoice.supplier,
-      'Tipo de documento': '',
-      'N.º do documento': invoice.ref,
-      ATCUD: '',
-      Base: '',
-      IVA: '',
-      'Criado por': user.name,
-      'Pago por': '',
-      'QR original': '',
-      Origem: invoice.fileLink ? 'upload' : 'manual',
-      'Data de criação': new Date().toISOString(),
-    }))
-
-    const worksheet = XLSX.utils.json_to_sheet(rows)
-    visibleInvoices.forEach((invoice, index) => {
-      if (!invoice.proofLink) return
-      const address = XLSX.utils.encode_cell({ r: index + 1, c: 6 })
-      setXlsxHyperlink(worksheet, address, invoice.proofLink)
-    })
-    worksheet['!cols'] = Object.keys(rows[0] ?? {}).map((key) => ({ wch: Math.max(key.length + 2, 16) }))
-    worksheet['!autofilter'] = { ref: `A1:S${Math.max(rows.length + 1, 1)}` }
-
+    const headers = [
+      'Nome',
+      'Ficheiro',
+      'Data',
+      'Valor (€)',
+      'Pago (Sim/Não)',
+      'Data de pagamento',
+      'Comprovativo',
+      'NIF emitente',
+      'Fornecedor',
+      'Tipo de documento',
+      'N.º do documento',
+      'ATCUD',
+      'Base',
+      'IVA',
+      'Criado por',
+      'Pago por',
+      'QR original',
+      'Origem',
+      'Data de criação',
+    ]
     const workbook = XLSX.utils.book_new()
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'Faturas')
+    const exportDate = new Date().toISOString()
+    const monthlySheets = groupInvoicesByMonth(visibleInvoices)
+
+    for (const sheet of monthlySheets) {
+      const rows = sheet.invoices.map((invoice) => [
+        invoice.ref,
+        '',
+        invoice.date,
+        invoice.amount,
+        invoice.status === 'Paga' ? 'Sim' : 'Não',
+        '',
+        invoice.proofLink ?? '',
+        '',
+        invoice.supplier,
+        '',
+        invoice.ref,
+        '',
+        '',
+        '',
+        user.name,
+        '',
+        '',
+        invoice.fileLink ? 'upload' : 'manual',
+        exportDate,
+      ])
+      const worksheet = XLSX.utils.aoa_to_sheet([headers, ...rows])
+
+      sheet.invoices.forEach((invoice, index) => {
+        if (!invoice.proofLink) return
+        const address = XLSX.utils.encode_cell({ r: index + 1, c: 6 })
+        setXlsxHyperlink(worksheet, address, invoice.proofLink)
+      })
+      worksheet['!cols'] = headers.map((header) => ({ wch: Math.max(header.length + 2, 16) }))
+      worksheet['!autofilter'] = { ref: `A1:S${Math.max(rows.length + 1, 1)}` }
+      XLSX.utils.book_append_sheet(workbook, worksheet, sheet.name)
+    }
+
     const workbookBytes = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer
     const fileName = `Faturas-${new Date().toISOString().slice(0, 10)}.xlsx`
 
