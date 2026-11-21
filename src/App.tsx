@@ -1201,7 +1201,7 @@ function App() {
       setWorkspaceReady(true)
       setShowCreateWorkspaceDialog(false)
       setNewWorkspaceName('')
-      setWorkspaceSuccess(`Estrutura "${workspace.name}" criada e selecionada.`)
+      setWorkspaceSuccess(`Estrutura "${workspace.name}" criada com folhas mensais e selecionada.`)
       setDriveWorkbook(null)
       setDriveExcelFiles([])
       setSelectedExcelFileId('')
@@ -1413,7 +1413,7 @@ function App() {
       } else if (workspace) {
         const rows = buildWorkspaceSheetRows(invoices, user.name)
         await saveInvoiceRows(workspace.spreadsheetId, rows)
-        setWorkspaceSuccess(`${rows.length} fatura(s) guardada(s) na folha Google.`)
+        setWorkspaceSuccess(`${rows.length} fatura(s) guardada(s) nas folhas mensais do Google.`)
       }
 
       setActivities((current) => [{

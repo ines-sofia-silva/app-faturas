@@ -1,3 +1,5 @@
+import { getInvoiceMonthSheetName, invoiceMonthSheetNames } from './monthlyInvoiceSheets'
+
 export type GoogleWorkspaceConfig = {
   id: string
   name: string
@@ -35,17 +37,23 @@ const supplierHeaders = ['NIF', 'Fornecedor']
 const encodeSheetRange = (sheetName: string, range: string) =>
   encodeURIComponent(`'${sheetName.replace(/'/g, "''")}'!${range}`)
 
+type SpreadsheetSheet = { properties?: { sheetId?: number; title?: string } }
+
+const getSpreadsheetSheets = async (accessToken: string, spreadsheetId: string) => {
+  const metadata = await googleFetch(
+    accessToken,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties(sheetId,title)`,
+  ) as { sheets?: SpreadsheetSheet[] }
+  return metadata.sheets ?? []
+}
+
 const getSpreadsheetSheetName = async (
   accessToken: string,
   spreadsheetId: string,
   preferredName: string,
   fallbackIndex: number,
 ) => {
-  const metadata = await googleFetch(
-    accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties.title`,
-  ) as { sheets?: Array<{ properties?: { title?: string } }> }
-  const sheets = metadata.sheets ?? []
+  const sheets = await getSpreadsheetSheets(accessToken, spreadsheetId)
   const sheetName = sheets.find((sheet) => sheet.properties?.title === preferredName)?.properties?.title
     ?? sheets[fallbackIndex]?.properties?.title
 
@@ -288,8 +296,16 @@ const createSpreadsheet = async (accessToken: string, title: string): Promise<{ 
     body: JSON.stringify({
       properties: { title },
       sheets: [
-        { properties: { sheetId: 0, title: 'Faturas', gridProperties: { frozenRowCount: 1 } } },
-        { properties: { sheetId: 1, title: 'Fornecedores', gridProperties: { frozenRowCount: 1 } } },
+        ...invoiceMonthSheetNames.map((monthName, index) => ({
+          properties: { sheetId: index, title: monthName, gridProperties: { frozenRowCount: 1 } },
+        })),
+        {
+          properties: {
+            sheetId: invoiceMonthSheetNames.length,
+            title: 'Fornecedores',
+            gridProperties: { frozenRowCount: 1 },
+          },
+        },
       ],
     }),
   }) as unknown as { spreadsheetId: string; spreadsheetUrl: string }
@@ -313,32 +329,68 @@ const findSpreadsheet = async (accessToken: string, title: string, parentId: str
   return data.files[0] ?? null
 }
 
+const getHeaderRequests = (sheetId: number, headers: string[]) => [
+  {
+    updateCells: {
+      range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: headers.length },
+      rows: [{ values: headers.map((header) => ({ userEnteredValue: { stringValue: header } })) }],
+      fields: 'userEnteredValue',
+    },
+  },
+  { repeatCell: { range: { sheetId, startRowIndex: 0, endRowIndex: 1 }, cell: { userEnteredFormat: { textFormat: { bold: true } } }, fields: 'userEnteredFormat.textFormat.bold' } },
+  { addProtectedRange: { protectedRange: { range: { sheetId, startRowIndex: 0, endRowIndex: 1 }, description: 'Cabeçalho protegido', warningOnly: false } } },
+]
+
 const writeHeadersAndProtect = async (accessToken: string, spreadsheetId: string) => {
+  const sheets = await getSpreadsheetSheets(accessToken, spreadsheetId)
+  const monthSheetIds = invoiceMonthSheetNames.map((name) => {
+    const sheetId = sheets.find((sheet) => sheet.properties?.title === name)?.properties?.sheetId
+    if (sheetId === undefined) throw new Error(`Não encontrei a folha mensal "${name}".`)
+    return sheetId
+  })
+  const supplierSheetId = sheets.find((sheet) => sheet.properties?.title === 'Fornecedores')?.properties?.sheetId
+  if (supplierSheetId === undefined) {
+    throw new Error('Não encontrei a folha de fornecedores.')
+  }
+
   await googleFetch(accessToken, `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
     method: 'POST',
     body: JSON.stringify({
       requests: [
-        {
-          updateCells: {
-            range: { sheetId: 0, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: invoiceHeaders.length },
-            rows: [{ values: invoiceHeaders.map((header) => ({ userEnteredValue: { stringValue: header } })) }],
-            fields: 'userEnteredValue',
-          },
-        },
-        {
-          updateCells: {
-            range: { sheetId: 1, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: supplierHeaders.length },
-            rows: [{ values: supplierHeaders.map((header) => ({ userEnteredValue: { stringValue: header } })) }],
-            fields: 'userEnteredValue',
-          },
-        },
-        { repeatCell: { range: { sheetId: 0, startRowIndex: 0, endRowIndex: 1 }, cell: { userEnteredFormat: { textFormat: { bold: true } } }, fields: 'userEnteredFormat.textFormat.bold' } },
-        { repeatCell: { range: { sheetId: 1, startRowIndex: 0, endRowIndex: 1 }, cell: { userEnteredFormat: { textFormat: { bold: true } } }, fields: 'userEnteredFormat.textFormat.bold' } },
-        { addProtectedRange: { protectedRange: { range: { sheetId: 0, startRowIndex: 0, endRowIndex: 1 }, description: 'Cabeçalho protegido', warningOnly: false } } },
-        { addProtectedRange: { protectedRange: { range: { sheetId: 1, startRowIndex: 0, endRowIndex: 1 }, description: 'Cabeçalho protegido', warningOnly: false } } },
+        ...monthSheetIds.flatMap((sheetId) => getHeaderRequests(sheetId, invoiceHeaders)),
+        ...getHeaderRequests(supplierSheetId, supplierHeaders),
       ],
     }),
   })
+}
+
+const ensureMonthlyInvoiceSheets = async (accessToken: string, spreadsheetId: string) => {
+  const existingSheets = await getSpreadsheetSheets(accessToken, spreadsheetId)
+  const existingNames = new Set(existingSheets.map((sheet) => sheet.properties?.title))
+  const missingMonthNames = invoiceMonthSheetNames.filter((name) => !existingNames.has(name))
+  if (!missingMonthNames.length) return existingSheets
+
+  await googleFetch(accessToken, `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
+    method: 'POST',
+    body: JSON.stringify({
+      requests: missingMonthNames.map((title) => ({
+        addSheet: { properties: { title, gridProperties: { frozenRowCount: 1 } } },
+      })),
+    }),
+  })
+
+  const updatedSheets = await getSpreadsheetSheets(accessToken, spreadsheetId)
+  const requests = missingMonthNames.flatMap((name) => {
+    const sheetId = updatedSheets.find((sheet) => sheet.properties?.title === name)?.properties?.sheetId
+    if (sheetId === undefined) throw new Error(`Não foi possível criar a folha "${name}".`)
+
+    return getHeaderRequests(sheetId, invoiceHeaders)
+  })
+  await googleFetch(accessToken, `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
+    method: 'POST',
+    body: JSON.stringify({ requests }),
+  })
+  return updatedSheets
 }
 
 const moveSpreadsheetToFolder = async (accessToken: string, spreadsheetId: string, folderId: string) => {
@@ -385,6 +437,8 @@ export const setupGoogleWorkspace = async (name: string): Promise<GoogleWorkspac
     spreadsheet = { id: created.spreadsheetId, name: spreadsheetTitle }
     await moveSpreadsheetToFolder(accessToken, spreadsheet.id, structureFolder.id)
     await writeHeadersAndProtect(accessToken, spreadsheet.id)
+  } else {
+    await ensureMonthlyInvoiceSheets(accessToken, spreadsheet.id)
   }
 
   const emails = (import.meta.env.VITE_AUTHORIZED_USERS ?? '')
@@ -655,7 +709,13 @@ export const uploadFileToDrive = async (
 
 export const appendInvoiceRow = async (spreadsheetId: string, values: unknown[]): Promise<void> => {
   const accessToken = await requestGoogleAccessToken()
-  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Faturas', 0)
+  const sheetName = getInvoiceMonthSheetName(String(values[2] ?? ''))
+  if (!sheetName) throw new Error('A fatura não tem uma data de emissão válida para escolher a folha mensal.')
+  const sheets = await ensureMonthlyInvoiceSheets(accessToken, spreadsheetId)
+  if (!sheets.some((sheet) => sheet.properties?.title === sheetName)) {
+    throw new Error(`Não encontrei a folha mensal "${sheetName}".`)
+  }
+
   await googleFetch(
     accessToken,
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A:A')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
@@ -668,12 +728,21 @@ export const appendInvoiceRow = async (spreadsheetId: string, values: unknown[])
 
 export const loadInvoiceRows = async (spreadsheetId: string): Promise<unknown[][]> => {
   const accessToken = await requestGoogleAccessToken()
-  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Faturas', 0)
-  const data = await googleFetch(
-    accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A2:T10000')}`,
-  ) as { values?: unknown[][] }
-  return data.values ?? []
+  const sheets = await ensureMonthlyInvoiceSheets(accessToken, spreadsheetId)
+  const availableNames = new Set(sheets.map((sheet) => sheet.properties?.title))
+  const invoiceSheetNames = [
+    ...invoiceMonthSheetNames.filter((name) => availableNames.has(name)),
+    ...(availableNames.has('Faturas') ? ['Faturas'] : []),
+  ]
+  const rowGroups = await Promise.all(invoiceSheetNames.map(async (sheetName) => {
+    const data = await googleFetch(
+      accessToken,
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A2:T10000')}`,
+    ) as { values?: unknown[][] }
+    return data.values ?? []
+  }))
+
+  return rowGroups.flat()
 }
 
 export const loadSupplierRows = async (spreadsheetId: string): Promise<Array<{ nif: string; supplier: string }>> => {
@@ -712,24 +781,61 @@ export const appendSupplierRows = async (
 
 export const saveInvoiceRows = async (spreadsheetId: string, rows: unknown[][]): Promise<void> => {
   const accessToken = await requestGoogleAccessToken()
-  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Faturas', 0)
+  const sheets = await ensureMonthlyInvoiceSheets(accessToken, spreadsheetId)
+  const availableNames = new Set(sheets.map((sheet) => sheet.properties?.title))
+  const rowsByMonth = new Map(invoiceMonthSheetNames.map((name) => [name, [] as unknown[][]]))
+  const rowsWithoutValidMonth: unknown[][] = []
+
+  for (const row of rows) {
+    const monthSheet = getInvoiceMonthSheetName(String(row[2] ?? ''))
+    if (!monthSheet) {
+      rowsWithoutValidMonth.push(row)
+      continue
+    }
+
+    rowsByMonth.get(monthSheet)?.push(row)
+  }
+
+  if (rowsWithoutValidMonth.length && !availableNames.has('Faturas')) {
+    throw new Error('Há faturas sem uma data de emissão válida para as organizar por mês.')
+  }
+
+  const rangesToClear = invoiceMonthSheetNames.map((name) => `'${name.replace(/'/g, "''")}'!A2:T10000`)
+  if (availableNames.has('Faturas')) rangesToClear.push("'Faturas'!A2:T10000")
   await googleFetch(
     accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchClear`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
     {
       method: 'POST',
-      body: JSON.stringify({ ranges: [`'${sheetName.replace(/'/g, "''")}'!A2:T10000`] }),
+      body: JSON.stringify({ ranges: rangesToClear }),
     },
   )
 
-  if (rows.length === 0) return
+  const data = invoiceMonthSheetNames
+    .map((name) => ({ name, values: rowsByMonth.get(name) ?? [] }))
+    .filter((entry) => entry.values.length > 0)
+    .map(({ name, values }) => ({
+      range: `'${name.replace(/'/g, "''")}'!A2`,
+      majorDimension: 'ROWS',
+      values,
+    }))
+
+  if (rowsWithoutValidMonth.length) {
+    data.push({
+      range: "'Faturas'!A2",
+      majorDimension: 'ROWS',
+      values: rowsWithoutValidMonth,
+    })
+  }
+
+  if (!data.length) return
 
   await googleFetch(
     accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A2:T10000')}?valueInputOption=USER_ENTERED`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
     {
-      method: 'PUT',
-      body: JSON.stringify({ majorDimension: 'ROWS', values: rows }),
+      method: 'POST',
+      body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data }),
     },
   )
 }
