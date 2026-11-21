@@ -468,7 +468,11 @@ export const setupGoogleWorkspace = async (name: string): Promise<GoogleWorkspac
 export const listGoogleWorkspaceConfigs = async (): Promise<GoogleWorkspaceConfig[]> => {
   const accessToken = await requestGoogleAccessToken()
   const driveRoot = await findFolder(accessToken, 'Faturas')
-  if (!driveRoot) return loadWorkspaceConfigs()
+  if (!driveRoot) {
+    writeWorkspaceConfigs([])
+    localStorage.removeItem(ACTIVE_CONFIG_KEY)
+    return []
+  }
 
   const rootQuery = encodeURIComponent(
     `'${escapeQuery(driveRoot.id)}' in parents and trashed=false`,
@@ -538,17 +542,16 @@ export const listGoogleWorkspaceConfigs = async (): Promise<GoogleWorkspaceConfi
     })
   }
 
-  const mergedConfigs = new Map<string, GoogleWorkspaceConfig>()
-  for (const config of loadWorkspaceConfigs()) mergedConfigs.set(config.id, config)
-  for (const config of remoteConfigs) {
-    if (config) mergedConfigs.set(config.id, config)
-  }
-  const configs = [...mergedConfigs.values()]
+  const configs = remoteConfigs.filter((config): config is GoogleWorkspaceConfig => config !== null)
   writeWorkspaceConfigs(configs)
 
   const activeId = localStorage.getItem(ACTIVE_CONFIG_KEY)
-  if (!configs.some((config) => config.id === activeId) && configs[0]) {
-    localStorage.setItem(ACTIVE_CONFIG_KEY, configs[0].id)
+  if (!configs.some((config) => config.id === activeId)) {
+    if (configs[0]) {
+      localStorage.setItem(ACTIVE_CONFIG_KEY, configs[0].id)
+    } else {
+      localStorage.removeItem(ACTIVE_CONFIG_KEY)
+    }
   }
 
   return configs

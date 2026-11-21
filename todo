@@ -9,5 +9,5 @@
 (X) ordenar pelo nome e pelo estado
 in the interface and also in the excel can you sort the faturas by status and then by nif and then by emission data
 (x) sheets per month
-( ) apagar estrutura, o que acontece as faturas?
+(X) apagar estrutura, o que acontece as faturas?
 when atualizar estruturas, if structure can not be found then delete from drop down option

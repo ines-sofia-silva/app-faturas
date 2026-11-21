@@ -108,6 +108,14 @@ const setXlsxHyperlink = (worksheet: XLSX.WorkSheet, address: string, url: strin
   if (cell) cell.l = { Target: url, Tooltip: 'Abrir comprovativo' }
 }
 
+const createQrReaders = () => ({
+  standard: new BrowserQRCodeReader(new Map([[DecodeHintType.TRY_HARDER, true]])),
+  pureBarcode: new BrowserQRCodeReader(new Map([
+    [DecodeHintType.TRY_HARDER, true],
+    [DecodeHintType.PURE_BARCODE, true],
+  ])),
+})
+
 const getStatusClassName = (status: InvoiceStatus) =>
   status.toLowerCase().replace(/\s+/g, '-')
 
@@ -393,7 +401,7 @@ function App() {
     [invoices],
   )
   const decodeQrFromPdf = async (file: File): Promise<string[]> => {
-    const reader = new BrowserQRCodeReader(new Map([[DecodeHintType.TRY_HARDER, true]]))
+    const readers = createQrReaders()
     const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise
     const qrCandidates: string[] = []
 
@@ -418,7 +426,7 @@ function App() {
         canvas.height = Math.ceil(viewport.height)
         await page.render({ canvas, canvasContext: context, viewport }).promise
 
-        qrCandidates.push(...decodeQrCodesFromCanvas(canvas, reader))
+        qrCandidates.push(...decodeQrCodesFromCanvas(canvas, readers.standard, [readers.pureBarcode]))
       } catch (error) {
         console.warn(`Não foi possível processar a página ${pageIndex} do PDF:`, error)
       } finally {
@@ -451,8 +459,8 @@ function App() {
       canvas.height = Math.ceil(image.naturalHeight * scale)
       context.drawImage(image, 0, 0, canvas.width, canvas.height)
 
-      const reader = new BrowserQRCodeReader(new Map([[DecodeHintType.TRY_HARDER, true]]))
-      return decodeQrCodesFromCanvas(canvas, reader)
+      const readers = createQrReaders()
+      return decodeQrCodesFromCanvas(canvas, readers.standard, [readers.pureBarcode])
     } finally {
       URL.revokeObjectURL(imageUrl)
     }
