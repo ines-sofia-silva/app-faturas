@@ -73,12 +73,6 @@ type DriveWorkbookState = {
   columnIndexes: Record<string, number>
 }
 
-type Activity = {
-  id: string
-  message: string
-  timestamp: string
-}
-
 const statusOptions: InvoiceStatus[] = ['Pendente', 'Paga', 'Em revisão', 'Duplicada']
 const allStatusFilters = ['Todas', ...statusOptions] as const
 
@@ -321,8 +315,6 @@ function App() {
   const [fileReadError, setFileReadError] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('Todas')
-  const [selectedInvoiceId, setSelectedInvoiceId] = useState<string>('')
-  const [activities, setActivities] = useState<Activity[]>([])
   const [workspaceError, setWorkspaceError] = useState('')
   const [workspaceSuccess, setWorkspaceSuccess] = useState('')
   const [lastUploadedDriveFile, setLastUploadedDriveFile] = useState<{ name: string; url: string } | null>(null)
@@ -351,7 +343,6 @@ function App() {
   const [savingTable, setSavingTable] = useState(false)
   const formRef = useRef<HTMLFormElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
-  const proofInputRef = useRef<HTMLInputElement | null>(null)
   const googleButtonRef = useRef<HTMLDivElement | null>(null)
 
   const handleSignOut = () => {
@@ -360,10 +351,6 @@ function App() {
   }
 
   const summaryCards = useMemo(() => buildSummaryCards(invoices), [invoices])
-  const selectedInvoice = useMemo(
-    () => invoices.find((invoice) => invoice.id === selectedInvoiceId) ?? null,
-    [invoices, selectedInvoiceId],
-  )
   const visibleInvoices = useMemo(() => {
     const normalizedSearch = searchTerm.trim().toLowerCase()
 
@@ -388,18 +375,6 @@ function App() {
       return (new Date(right.date).getTime() || 0) - (new Date(left.date).getTime() || 0)
     })
   }, [invoices, searchTerm, statusFilter])
-  const paidValue = useMemo(
-    () => invoices.filter((invoice) => invoice.status === 'Paga').reduce((total, invoice) => total + invoice.amount, 0),
-    [invoices],
-  )
-  const pendingValue = useMemo(
-    () => invoices.filter((invoice) => invoice.status === 'Pendente').reduce((total, invoice) => total + invoice.amount, 0),
-    [invoices],
-  )
-  const paymentQueue = useMemo(
-    () => invoices.filter((invoice) => invoice.status !== 'Paga').slice(0, 3),
-    [invoices],
-  )
   const decodeQrFromPdf = async (file: File): Promise<string[]> => {
     const readers = createQrReaders()
     const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise
@@ -672,8 +647,6 @@ function App() {
     let active = true
     setWorkspaceReady(true)
     setInvoices([])
-    setActivities([])
-    setSelectedInvoiceId('')
     setDriveWorkbook(null)
 
     loadInvoiceRows(workspace.spreadsheetId)
@@ -694,7 +667,7 @@ function App() {
             amount: Number(row[3]) || 0,
             fileName: String(row[0] ?? ''),
             fileLink: String(row[1] ?? ''),
-            paidDate: String(row[5] ?? ''),
+            paidDate: excelDateToInput(row[5]),
             proofLink: String(row[6] ?? ''),
             nif: String(row[7] ?? ''),
             documentType: String(row[9] ?? ''),
@@ -918,14 +891,6 @@ function App() {
       setShowManualInvoiceDialog(false)
       setSupplierLookup({})
       setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
-      setActivities((current) => [
-        ...savedInvoices.map((invoice, index) => ({
-          id: `act-${Date.now()}-${index}`,
-          message: `Fatura ${invoice.ref} guardada no Drive e na tabela`,
-          timestamp: 'Agora',
-        })),
-        ...current,
-      ])
       setWorkspaceSuccess(savedInvoices.length
         ? `${savedInvoices.length} fatura(s) guardada(s) em Faturas/Faturas.`
         : 'Nenhuma fatura foi inserida.')
@@ -939,14 +904,6 @@ function App() {
       )
       if (savedInvoices.length) {
         setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
-        setActivities((current) => [
-          ...savedInvoices.map((invoice, index) => ({
-            id: `act-${Date.now()}-${index}`,
-            message: `Fatura ${invoice.ref} guardada no Drive e na tabela`,
-            timestamp: 'Agora',
-          })),
-          ...current,
-        ])
       }
       const errorMessage = error instanceof Error ? error.message : 'Não foi possível guardar os ficheiros no Google.'
       setWorkspaceError(savedInvoices.length
@@ -969,23 +926,14 @@ function App() {
           ? {
               ...invoice,
               status: nextStatus,
+              paidDate: nextStatus === 'Paga'
+                ? invoice.paidDate || new Date().toISOString().slice(0, 10)
+                : '',
             }
           : invoice,
       ),
     )
 
-    const updatedInvoice = invoices.find((invoice) => invoice.id === id)
-
-    if (updatedInvoice) {
-      setActivities((current) => [
-        {
-          id: `act-${Date.now()}`,
-          message: `Fatura ${updatedInvoice.ref} marcada como ${nextStatus.toLowerCase()}`,
-          timestamp: 'Agora',
-        },
-        ...current,
-      ])
-    }
   }
 
   const handleDeleteInvoice = (id: string) => {
@@ -1001,15 +949,7 @@ function App() {
       return
     }
 
-    setInvoices((current) => {
-      const filtered = current.filter((invoice) => invoice.id !== id)
-
-      if (selectedInvoiceId === id) {
-        setSelectedInvoiceId(filtered[0]?.id ?? '')
-      }
-
-      return filtered
-    })
+    setInvoices((current) => current.filter((invoice) => invoice.id !== id))
   }
 
   const updateInvoiceField = (
@@ -1136,8 +1076,6 @@ function App() {
     setDriveExcelFiles([])
     setSelectedExcelFileId('')
     setInvoices([])
-    setSelectedInvoiceId('')
-    setActivities([])
     setSearchTerm('')
     setStatusFilter('Todas')
     setInvoiceFiles([])
@@ -1192,8 +1130,6 @@ function App() {
       setDriveExcelFiles([])
       setSelectedExcelFileId('')
       setInvoices([])
-      setSelectedInvoiceId('')
-      setActivities([])
       setSearchTerm('')
       setStatusFilter('Todas')
       setInvoiceFiles([])
@@ -1214,16 +1150,17 @@ function App() {
     }
   }
 
-  const handleProofUpload = async (event: ChangeEvent<HTMLInputElement>) => {
+  const handleProofUpload = async (invoiceId: string, event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
-    if (!file || !selectedInvoice) return
+    const invoiceToUpdate = invoices.find((invoice) => invoice.id === invoiceId)
+    if (!file || !invoiceToUpdate) return
 
     let proofUploaded = false
     try {
       const workspace = loadWorkspaceConfig()
       if (!workspace) throw new Error('Configura primeiro a estrutura Google.')
 
-      const safeInvoiceName = selectedInvoice.ref.replace(/[^a-zA-Z0-9_-]/g, '-')
+      const safeInvoiceName = invoiceToUpdate.ref.replace(/[^a-zA-Z0-9_-]/g, '-')
       const extension = file.name.includes('.') ? `.${file.name.split('.').pop()}` : ''
       const fileName = `Comprovativo-${safeInvoiceName}-${Date.now()}${extension}`
 
@@ -1237,7 +1174,7 @@ function App() {
       proofUploaded = true
       const proofLink = uploaded.webViewLink || `https://drive.google.com/open?id=${uploaded.id}`
       const updatedInvoices = invoices.map((invoice) =>
-        invoice.id === selectedInvoice.id ? { ...invoice, proofLink } : invoice,
+        invoice.id === invoiceToUpdate.id ? { ...invoice, proofLink } : invoice,
       )
       setInvoices(updatedInvoices)
 
@@ -1247,16 +1184,8 @@ function App() {
         await saveInvoiceRows(workspace.spreadsheetId, buildWorkspaceSheetRows(updatedInvoices, user.name))
       }
 
-      setActivities((current) => [
-        {
-          id: `act-${Date.now()}`,
-          message: `Comprovativo enviado para a fatura ${selectedInvoice.ref}`,
-          timestamp: 'Agora',
-        },
-        ...current,
-      ])
       setWorkspaceError('')
-      setWorkspaceSuccess(`Comprovativo da fatura ${selectedInvoice.ref} guardado no Drive e no Excel.`)
+      setWorkspaceSuccess(`Comprovativo da fatura ${invoiceToUpdate.ref} guardado no Drive e no Excel.`)
     } catch (error) {
       console.error('Erro ao guardar o comprovativo:', error)
       const errorMessage = error instanceof Error ? error.message : 'Não foi possível guardar o comprovativo.'
@@ -1349,7 +1278,7 @@ function App() {
           amount: Number(value('amount')) || 0,
           fileName: String(value('fileName') ?? ''),
           fileLink: String(value('fileLink') ?? ''),
-          paidDate: String(value('paidDate') ?? ''),
+          paidDate: excelDateToInput(value('paidDate')),
           proofLink: String(value('proofLink') ?? ''),
           nif: String(value('nif') ?? ''),
           documentType: String(value('documentType') ?? ''),
@@ -1361,7 +1290,6 @@ function App() {
       }).filter((invoice) => invoice.ref || invoice.supplier)
 
       setInvoices(importedInvoices)
-      setSelectedInvoiceId('')
       setDriveWorkbook({
         fileId: selectedFile.id,
         fileName: selectedFile.name,
@@ -1402,11 +1330,6 @@ function App() {
         setWorkspaceSuccess(`${rows.length} fatura(s) guardada(s) nas folhas mensais do Google.`)
       }
 
-      setActivities((current) => [{
-        id: `act-${Date.now()}`,
-        message: `Tabela sincronizada: ${invoices.length} fatura(s)`,
-        timestamp: 'Agora',
-      }, ...current])
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível guardar toda a tabela.')
     } finally {
@@ -1583,18 +1506,25 @@ function App() {
               <table className="invoice-table">
                 <thead>
                   <tr>
-                    <th>NIF</th>
-                    <th>Nome</th>
-                    <th>N.º da fatura</th>
-                    <th>Data</th>
-                    <th>Valor</th>
+                    <th>Fornecedor</th>
+                    <th>Emissão</th>
+                    <th>Valor (€)</th>
                     <th>Estado</th>
+                    <th>Fatura</th>
+                    <th>Comprovativo</th>
+                    <th>NIF</th>
+                    <th>N.º da fatura</th>
+                    <th>Tipo doc.</th>
+                    <th>Base (€)</th>
+                    <th>IVA (€)</th>
+                    <th>ATCUD</th>
+                    <th>Pago em</th>
                   </tr>
                 </thead>
                 <tbody>
                   {visibleInvoices.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="empty-state">
+                      <td colSpan={13} className="empty-state">
                         Nenhuma fatura encontrada com estes critérios.
                       </td>
                     </tr>
@@ -1602,55 +1532,27 @@ function App() {
                     visibleInvoices.map((invoice) => (
                       <tr
                         key={invoice.id}
-                        className={[
-                          selectedInvoice?.id === invoice.id ? 'selected-row' : '',
-                          `status-row-${getStatusClassName(invoice.status)}`,
-                        ]
-                          .filter(Boolean)
-                          .join(' ')}
-                        onClick={() => setSelectedInvoiceId(invoice.id)}
+                        className={`status-row-${getStatusClassName(invoice.status)}`}
                       >
-                        <td>
-                          <input
-                            className="inline-edit-input"
-                            type="text"
-                            value={invoice.nif ?? ''}
-                            onClick={(event) => event.stopPropagation()}
-                            onChange={(event) => updateInvoiceField(invoice.id, 'nif', event.target.value)}
-                            aria-label={`NIF do fornecedor ${invoice.supplier}`}
-                          />
-                        </td>
-                        <td>
+                        <td data-label="Fornecedor">
                           <input
                             className="inline-edit-input"
                             type="text"
                             value={invoice.supplier}
-                            onClick={(event) => event.stopPropagation()}
                             onChange={(event) => updateInvoiceField(invoice.id, 'supplier', event.target.value)}
                             aria-label={`Nome do fornecedor da fatura ${invoice.ref}`}
                           />
                         </td>
-                        <td>
-                          <input
-                            className="inline-edit-input"
-                            type="text"
-                            value={invoice.ref}
-                            onClick={(event) => event.stopPropagation()}
-                            onChange={(event) => updateInvoiceField(invoice.id, 'ref', event.target.value)}
-                            aria-label="Número da fatura"
-                          />
-                        </td>
-                        <td>
+                        <td data-label="Emissão">
                           <input
                             className="inline-edit-input"
                             type="date"
                             value={invoice.date}
-                            onClick={(event) => event.stopPropagation()}
                             onChange={(event) => updateInvoiceField(invoice.id, 'date', event.target.value)}
                             aria-label={`Data de emissão da fatura ${invoice.ref}`}
                           />
                         </td>
-                        <td>
+                        <td data-label="Valor (€)">
                           <div className="amount-actions">
                             <input
                               className="inline-edit-input amount-input"
@@ -1658,28 +1560,23 @@ function App() {
                               min="0.01"
                               step="0.01"
                               value={invoice.amount}
-                              onClick={(event) => event.stopPropagation()}
                               onChange={(event) => updateInvoiceField(invoice.id, 'amount', Number(event.target.value))}
                               aria-label={`Valor da fatura ${invoice.ref}`}
                             />
                             <button
                               type="button"
                               className="delete-button"
-                              onClick={(event) => {
-                                event.stopPropagation()
-                                handleDeleteInvoice(invoice.id)
-                              }}
+                              onClick={() => handleDeleteInvoice(invoice.id)}
                               aria-label={`Remover fatura ${invoice.ref}`}
                             >
                               ×
                             </button>
                           </div>
                         </td>
-                        <td>
+                        <td data-label="Estado">
                           <select
                             className="status-select"
                             value={invoice.status}
-                            onClick={(event) => event.stopPropagation()}
                             onChange={(event) => {
                               const nextStatus = event.target.value as InvoiceStatus
                               updateInvoiceField(invoice.id, 'status', nextStatus)
@@ -1694,6 +1591,70 @@ function App() {
                             ))}
                           </select>
                         </td>
+                        <td data-label="Fatura">
+                          <div className="invoice-row-actions">
+                            {invoice.fileLink ? (
+                              <a
+                                className="invoice-row-link"
+                                href={invoice.fileLink}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                Ver fatura ↗
+                              </a>
+                            ) : (
+                              <span className="invoice-row-missing">Sem fatura</span>
+                            )}
+                          </div>
+                        </td>
+                        <td data-label="Comprovativo">
+                          <div className="invoice-row-actions">
+                            {invoice.proofLink ? (
+                              <a
+                                className="invoice-row-link"
+                                href={invoice.proofLink}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                Ver comprovativo ↗
+                              </a>
+                            ) : (
+                              <label className="invoice-row-upload">
+                                Adicionar comprovativo
+                                <input
+                                  type="file"
+                                  accept="image/*,.pdf"
+                                  className="sr-only"
+                                  onChange={(event) => handleProofUpload(invoice.id, event)}
+                                  aria-label={`Adicionar comprovativo da fatura ${invoice.ref}`}
+                                />
+                              </label>
+                            )}
+                          </div>
+                        </td>
+                        <td data-label="NIF">
+                          <input
+                            className="inline-edit-input"
+                            type="text"
+                            value={invoice.nif ?? ''}
+                            onChange={(event) => updateInvoiceField(invoice.id, 'nif', event.target.value)}
+                            aria-label={`NIF do fornecedor ${invoice.supplier}`}
+                          />
+                        </td>
+                        <td data-label="N.º da fatura">
+                          <input
+                            className="inline-edit-input"
+                            type="text"
+                            value={invoice.ref}
+                            onChange={(event) => updateInvoiceField(invoice.id, 'ref', event.target.value)}
+                            aria-label="Número da fatura"
+                          />
+                        </td>
+                        <td data-label="Tipo doc.">{invoice.documentType || '—'}</td>
+                        <td data-label="Base (€)">{invoice.base || '—'}</td>
+                        <td data-label="IVA (€)">{invoice.iva || '—'}</td>
+                        <td data-label="ATCUD">{invoice.atcud || '—'}</td>
+                        <td data-label="Pago em">{invoice.paidDate ? formatDate(invoice.paidDate) : '—'}</td>
                       </tr>
                     ))
                   )}
@@ -1795,143 +1756,6 @@ function App() {
               </div>
             </form>
 
-            <div className="detail-panel">
-              <div className="panel-header compact">
-                <div>
-                  <p className="eyebrow">Detalhe</p>
-                  <h3>Fatura selecionada</h3>
-                </div>
-              </div>
-
-              {selectedInvoice ? (
-                <>
-                  <div className="detail-summary">
-                    <strong>{selectedInvoice.ref}</strong>
-                    <span>{selectedInvoice.supplier}</span>
-                  </div>
-                  {selectedInvoice.fileLink && (
-                    <a className="invoice-drive-link" href={selectedInvoice.fileLink} target="_blank" rel="noreferrer">
-                      Abrir ficheiro da fatura no Drive
-                    </a>
-                  )}
-                  {selectedInvoice.proofLink && (
-                    <a className="invoice-drive-link" href={selectedInvoice.proofLink} target="_blank" rel="noreferrer">
-                      Abrir comprovativo no Drive
-                    </a>
-                  )}
-
-                  <dl className="detail-list">
-                    <div>
-                      <dt>Data</dt>
-                      <dd>{formatDate(selectedInvoice.date)}</dd>
-                    </div>
-                    <div>
-                      <dt>Status</dt>
-                      <dd>{selectedInvoice.status}</dd>
-                    </div>
-                    <div>
-                      <dt>Valor</dt>
-                      <dd>{formatCurrency(selectedInvoice.amount)}</dd>
-                    </div>
-                  </dl>
-
-                  <div className="detail-actions">
-                    <label className="secondary-button small-button proof-upload-button">
-                      {selectedInvoice.proofLink ? 'Substituir comprovativo' : 'Adicionar comprovativo'}
-                      <input
-                        ref={proofInputRef}
-                        type="file"
-                        accept="image/*,.pdf"
-                        className="sr-only"
-                        onChange={handleProofUpload}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      className="secondary-button small-button"
-                      onClick={() => handleStatusChange(selectedInvoice.id, 'Paga')}
-                    >
-                      Marcar paga
-                    </button>
-                    <button
-                      type="button"
-                      className="secondary-button small-button"
-                      onClick={() => handleStatusChange(selectedInvoice.id, 'Pendente')}
-                    >
-                      Marcar pendente
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <p className="empty-payment-list">Sem fatura selecionada.</p>
-              )}
-            </div>
-
-            <div className="payment-panel">
-              <div className="payment-summary">
-                <div>
-                  <span>Pagamentos</span>
-                  <strong>{formatCurrency(paidValue)}</strong>
-                </div>
-                <div>
-                  <span>Pendentes</span>
-                  <strong>{formatCurrency(pendingValue)}</strong>
-                </div>
-              </div>
-
-              <div className="payment-list">
-                <p className="card-label">Próximas ações</p>
-                {paymentQueue.length === 0 ? (
-                  <p className="empty-payment-list">Sem pendências neste momento.</p>
-                ) : (
-                  paymentQueue.map((invoice) => (
-                    <div key={invoice.id} className="payment-item">
-                      <div>
-                        <strong>{invoice.supplier}</strong>
-                        <small>{invoice.ref}</small>
-                      </div>
-                      <span>{formatCurrency(invoice.amount)}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-
-            <div className="activity-panel">
-              <div className="panel-header compact">
-                <div>
-                  <p className="eyebrow">Histórico</p>
-                  <h3>Atividade recente</h3>
-                </div>
-              </div>
-
-              <ul className="activity-list">
-                {activities.map((activity) => (
-                  <li key={activity.id}>
-                    <span className="activity-dot" />
-                    <div>
-                      <strong>{activity.message}</strong>
-                      <small>{activity.timestamp}</small>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            <ul className="task-list">
-              <li>
-                <span className="task-dot green" />
-                Validar faturas pendentes
-              </li>
-              <li>
-                <span className="task-dot amber" />
-                Confirmar pagamentos programados
-              </li>
-              <li>
-                <span className="task-dot red" />
-                Revisar duplicados encontrados
-              </li>
-            </ul>
           </article>
         </section>
       </main>
