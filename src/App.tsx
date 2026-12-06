@@ -1,4 +1,4 @@
-import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { BrowserQRCodeReader } from '@zxing/browser'
 import { DecodeHintType } from '@zxing/library'
 import * as pdfjsLib from 'pdfjs-dist'
@@ -60,6 +60,18 @@ type Invoice = {
   iva?: string
   paidDate?: string
   sheetValues?: unknown[]
+}
+
+type InvoiceQueueResult = {
+  fileName: string
+  status: 'saved' | 'skipped' | 'failed'
+  invoiceCount: number
+  message: string
+}
+
+type SupplierPromptResult = {
+  suppliers: Array<{ nif: string; supplier: string }>
+  error?: string
 }
 
 type DriveWorkbookState = {
@@ -331,9 +343,12 @@ function App() {
   const [loadingExcelFiles, setLoadingExcelFiles] = useState(false)
   const [importingExcel, setImportingExcel] = useState(false)
   const [driveWorkbook, setDriveWorkbook] = useState<DriveWorkbookState | null>(null)
-  const [invoiceFiles, setInvoiceFiles] = useState<File[]>([])
-  const [invoiceQrFields, setInvoiceQrFields] = useState<InvoiceQrFields[][]>([])
+  const [invoiceQrFields, setInvoiceQrFields] = useState<InvoiceQrFields[]>([])
   const [manualInvoiceIndexes, setManualInvoiceIndexes] = useState<number[]>([])
+  const [isProcessingQueue, setIsProcessingQueue] = useState(false)
+  const [queueProgress, setQueueProgress] = useState<{ current: number; total: number; fileName: string } | null>(null)
+  const [queueResults, setQueueResults] = useState<InvoiceQueueResult[]>([])
+  const [currentQueueFileName, setCurrentQueueFileName] = useState('')
   const [supplierLookup, setSupplierLookup] = useState<Record<string, string>>({})
   const [newSuppliers, setNewSuppliers] = useState<Array<{ nif: string; supplier: string }>>([])
   const [supplierLookupError, setSupplierLookupError] = useState('')
@@ -344,8 +359,12 @@ function App() {
   const formRef = useRef<HTMLFormElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const googleButtonRef = useRef<HTMLDivElement | null>(null)
+  const queueActiveRef = useRef(false)
+  const manualInvoiceResolverRef = useRef<((fields: InvoiceQrFields[] | null) => void) | null>(null)
+  const supplierResolverRef = useRef<((result: SupplierPromptResult | null) => void) | null>(null)
 
   const handleSignOut = () => {
+    if (queueActiveRef.current) return
     clearGoogleAccessToken()
     signOut()
   }
@@ -441,94 +460,347 @@ function App() {
     }
   }
 
-  const handleImageUpload = async (event: ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.target.files ?? [])
-    if (!files.length) return
+  const requestManualInvoiceDetails = (
+    fileName: string,
+    fields: InvoiceQrFields[],
+    indexes: number[],
+  ) => new Promise<InvoiceQrFields[] | null>((resolve) => {
+    manualInvoiceResolverRef.current = resolve
+    setCurrentQueueFileName(fileName)
+    setInvoiceQrFields(fields)
+    setManualInvoiceIndexes(indexes)
+    setShowManualInvoiceDialog(true)
+  })
 
-    setInvoiceFiles(files)
+  const requestSupplierDetails = (suppliers: Array<{ nif: string; supplier: string }>) =>
+    new Promise<SupplierPromptResult | null>((resolve) => {
+      supplierResolverRef.current = resolve
+      setNewSuppliers(suppliers)
+    })
+
+  const processInvoiceQueue = async (files: File[]) => {
+    const results: InvoiceQueueResult[] = []
+    let nextInvoices = [...invoices]
+    let knownSuppliers = { ...supplierLookup }
+    let supplierRowsLoaded = false
+    let invoiceFolderId = ''
+    const workspace = loadWorkspaceConfig()
+
+    for (const invoice of nextInvoices) {
+      const nif = normalizeNif(invoice.nif ?? '')
+      if (nif && invoice.supplier) knownSuppliers[nif] = invoice.supplier
+    }
+
+    setSupplierLookup(knownSuppliers)
+
+    for (const [fileIndex, file] of files.entries()) {
+      setQueueProgress({ current: fileIndex + 1, total: files.length, fileName: file.name })
+      setCurrentQueueFileName(file.name)
+      setIsParsingFiles(true)
+      setFileReadError('')
+      setWorkspaceError('')
+      let uploadedFileUrl = ''
+      let savedInvoiceCount = 0
+
+      try {
+        if (!user) throw new Error('Inicia sessão antes de processar faturas.')
+        if (!workspace && !driveWorkbook) {
+          throw new Error('Importa uma folha Excel do Drive ou configura o Google Workspace antes de guardar.')
+        }
+
+        if (workspace && !supplierRowsLoaded) {
+          const supplierRows = await loadSupplierRows(workspace.spreadsheetId)
+          for (const supplier of supplierRows) {
+            knownSuppliers[normalizeNif(supplier.nif)] = supplier.supplier
+          }
+          supplierRowsLoaded = true
+          setSupplierLookup(knownSuppliers)
+        }
+
+        let fieldsForFile: InvoiceQrFields[]
+        const qrErrors: string[] = []
+        const qrWarnings: string[] = []
+        try {
+          const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+          const qrTexts = isPdf ? await decodeQrFromPdf(file) : await decodeQrFromImage(file)
+          fieldsForFile = selectInvoiceQrCandidates(qrTexts).map((qrText) => {
+            const result = parseInvoiceQr(qrText)
+            qrErrors.push(...result.errors)
+            qrWarnings.push(...result.warnings)
+            return result.fields
+          })
+          if (!fieldsForFile.length) fieldsForFile = [{ raw: {} }]
+        } catch (error) {
+          console.error(`Não foi possível ler o QR de ${file.name}:`, error)
+          fieldsForFile = [{ raw: {} }]
+          setFileReadError(`Não foi possível ler um QR neste ficheiro. Preenche os dados manualmente.`)
+        } finally {
+          setIsParsingFiles(false)
+        }
+
+        setQrValidation({ errors: qrErrors, warnings: qrWarnings })
+        setInvoiceQrFields(fieldsForFile)
+        const missingIndexes = fieldsForFile.flatMap((fields, index) =>
+          hasRequiredInvoiceDetails(fields) ? [] : [index],
+        )
+
+        if (missingIndexes.length) {
+          setFileReadError('Completa os dados obrigatórios deste ficheiro para continuar.')
+          const completedFields = await requestManualInvoiceDetails(file.name, fieldsForFile, missingIndexes)
+          if (!completedFields) {
+            results.push({
+              fileName: file.name,
+              status: 'skipped',
+              invoiceCount: 0,
+              message: 'Ficheiro ignorado; os dados não foram completados.',
+            })
+            setQueueResults([...results])
+            continue
+          }
+          fieldsForFile = completedFields
+          setInvoiceQrFields(completedFields)
+          setManualInvoiceIndexes([])
+          setFileReadError('')
+        }
+
+        const missingNifs = [...new Set(
+          fieldsForFile
+            .map((fields) => normalizeNif(fields.nif ?? ''))
+            .filter((nif) => /^\d{9}$/.test(nif) && !knownSuppliers[nif]),
+        )]
+        if (missingNifs.length) {
+          if (!workspace) {
+            throw new Error('Configura o Google Workspace para associar novos NIF a fornecedores.')
+          }
+
+          const supplierResult = await requestSupplierDetails(
+            missingNifs.map((nif) => ({ nif, supplier: '' })),
+          )
+          if (!supplierResult) {
+            results.push({
+              fileName: file.name,
+              status: 'skipped',
+              invoiceCount: 0,
+              message: 'Ficheiro ignorado; a associação do fornecedor foi cancelada.',
+            })
+            setQueueResults([...results])
+            continue
+          }
+          if (supplierResult.error) throw new Error(supplierResult.error)
+
+          for (const supplier of supplierResult.suppliers) {
+            knownSuppliers[normalizeNif(supplier.nif)] = supplier.supplier
+          }
+          setSupplierLookup(knownSuppliers)
+        }
+
+        const fileReference = file.name.replace(/\.[^.]+$/, '').trim()
+        const invoicesForDuplicateCheck: Array<Pick<Invoice, 'ref' | 'supplier' | 'date' | 'amount'>> =
+          nextInvoices.map(({ ref, supplier, date, amount }) => ({ ref, supplier, date, amount }))
+        const acceptedCandidates: Array<{
+          fields: InvoiceQrFields
+          ref: string
+          supplier: string
+          date: string
+          amount: number
+          duplicateMatch: ReturnType<typeof findDuplicateInvoice>
+        }> = []
+        let skippedDuplicates = 0
+
+        for (const fields of fieldsForFile) {
+          const ref = fields.documentNumber?.trim() || fileReference || 'Fatura sem referência'
+          const supplier = knownSuppliers[normalizeNif(fields.nif ?? '')] || 'Por identificar'
+          const date = fields.date || new Date().toISOString().slice(0, 10)
+          const amount = fields.amount ?? 0
+          const duplicateMatch = findDuplicateInvoice(invoicesForDuplicateCheck, { ref, supplier, date, amount })
+
+          if (duplicateMatch) {
+            const duplicateReference = duplicateMatch.ref || duplicateMatch.supplier || 'sem referência'
+            const shouldInsert = window.confirm(
+              `Já existe uma fatura semelhante (${duplicateReference}). Queres inseri-la mesmo assim?`,
+            )
+            if (!shouldInsert) {
+              skippedDuplicates += 1
+              continue
+            }
+          }
+
+          acceptedCandidates.push({ fields, ref, supplier, date, amount, duplicateMatch })
+          invoicesForDuplicateCheck.push({ ref, supplier, date, amount })
+        }
+
+        if (!acceptedCandidates.length) {
+          results.push({
+            fileName: file.name,
+            status: 'skipped',
+            invoiceCount: 0,
+            message: 'Ficheiro ignorado por duplicado.',
+          })
+          setQueueResults([...results])
+          continue
+        }
+
+        setSavingToGoogle(true)
+        if (!invoiceFolderId) invoiceFolderId = await ensureInvoiceFolder(workspace)
+
+        const extensionStart = file.name.lastIndexOf('.')
+        const extension = extensionStart > 0 ? file.name.slice(extensionStart) : ''
+        const firstCandidate = acceptedCandidates[0]
+        const fileName = `${sanitizeFileNamePart(firstCandidate.supplier)} - ${sanitizeFileNamePart(firstCandidate.ref)} - ${firstCandidate.date}${extension}`
+        const uploaded = await uploadFileToDrive(
+          file,
+          fileName,
+          invoiceFolderId,
+          file.type || 'application/octet-stream',
+        )
+        uploadedFileUrl = uploaded.webViewLink || `https://drive.google.com/open?id=${uploaded.id}`
+        setLastUploadedDriveFile({ name: uploaded.name, url: uploadedFileUrl })
+
+        const fileInvoices: Invoice[] = acceptedCandidates.map(
+          ({ fields, ref, supplier, date, amount, duplicateMatch }, index) => ({
+            id: globalThis.crypto?.randomUUID?.() ?? `INV-${Date.now()}-${fileIndex}-${index}`,
+            ref,
+            supplier,
+            date,
+            status: duplicateMatch ? 'Duplicada' : 'Pendente',
+            amount,
+            fileName,
+            fileLink: uploadedFileUrl,
+            nif: fields.nif,
+            documentType: fields.documentType,
+            atcud: fields.atcud,
+            base: fields.base === undefined ? '' : String(fields.base),
+            iva: fields.iva === undefined ? '' : String(fields.iva),
+          }),
+        )
+
+        if (driveWorkbook) {
+          const candidateInvoices = [...fileInvoices, ...nextInvoices]
+          await persistDriveWorkbookRows(driveWorkbook, candidateInvoices, user.name)
+          nextInvoices = candidateInvoices
+          savedInvoiceCount = fileInvoices.length
+        } else if (workspace) {
+          for (const [candidateIndex, invoice] of fileInvoices.entries()) {
+            const fields = acceptedCandidates[candidateIndex].fields
+            await appendInvoiceRow(workspace.spreadsheetId, [
+              fileName,
+              uploadedFileUrl,
+              invoice.date,
+              invoice.amount,
+              'Não',
+              '',
+              '',
+              fields.nif ?? '',
+              invoice.supplier,
+              fields.documentType ?? '',
+              invoice.ref,
+              fields.atcud ?? '',
+              fields.base ?? '',
+              fields.iva ?? '',
+              user.name,
+              '',
+              '',
+              'upload',
+              new Date().toISOString(),
+              'Não',
+            ])
+            nextInvoices = [invoice, ...nextInvoices]
+            savedInvoiceCount += 1
+            setInvoices(nextInvoices)
+          }
+        }
+
+        setInvoices(nextInvoices)
+        results.push({
+          fileName: file.name,
+          status: 'saved',
+          invoiceCount: savedInvoiceCount,
+          message: skippedDuplicates
+            ? `${savedInvoiceCount} fatura(s) gravada(s); ${skippedDuplicates} duplicada(s) ignorada(s).`
+            : `${savedInvoiceCount} fatura(s) gravada(s).`,
+        })
+      } catch (error) {
+        console.error(`Erro ao processar ${file.name}:`, error)
+        const errorMessage = error instanceof Error ? error.message : 'Não foi possível processar este ficheiro.'
+        results.push({
+          fileName: file.name,
+          status: 'failed',
+          invoiceCount: savedInvoiceCount,
+          message: uploadedFileUrl
+            ? `${errorMessage} O ficheiro foi carregado para o Drive: ${uploadedFileUrl}`
+            : errorMessage,
+        })
+        setInvoices(nextInvoices)
+      } finally {
+        setIsParsingFiles(false)
+        setSavingToGoogle(false)
+        setInvoiceQrFields([])
+        setManualInvoiceIndexes([])
+        setShowManualInvoiceDialog(false)
+        setNewSuppliers([])
+        setQueueResults([...results])
+      }
+    }
+
+    const savedCount = results.reduce((total, result) => total + result.invoiceCount, 0)
+    const skippedCount = results.filter((result) => result.status === 'skipped').length
+    const failedCount = results.filter((result) => result.status === 'failed').length
+    setInvoiceQrFields([])
+    setManualInvoiceIndexes([])
+    setSupplierLookup({})
+    setSupplierLookupError('')
+    setQueueProgress(null)
+    setCurrentQueueFileName('')
+    setQueueResults(results)
+    setWorkspaceError(failedCount ? `${failedCount} ficheiro(s) não foram processados; consulta o resumo.` : '')
+    setWorkspaceSuccess(
+      `${savedCount} fatura(s) gravada(s), ${skippedCount} ficheiro(s) ignorado(s), ${failedCount} com erro.`,
+    )
+    setIsProcessingQueue(false)
+    queueActiveRef.current = false
+  }
+
+  const handleImageUpload = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files ?? [])
+    event.target.value = ''
+    if (!files.length || queueActiveRef.current) return
+
+    queueActiveRef.current = true
     setInvoiceQrFields([])
     setManualInvoiceIndexes([])
     setShowManualInvoiceDialog(false)
     setSupplierLookup({})
     setNewSuppliers([])
     setSupplierLookupError('')
-    setIsParsingFiles(true)
+    setIsProcessingQueue(true)
+    setQueueProgress({ current: 1, total: files.length, fileName: files[0].name })
+    setQueueResults([])
     setDuplicateWarning('')
     setQrValidation({ errors: [], warnings: [] })
     setFileReadError('')
     setWorkspaceError('')
-    event.target.value = ''
-
-    const parsedFields: InvoiceQrFields[][] = []
-    const qrErrors: string[] = []
-    const qrWarnings: string[] = []
-
-    try {
-      for (const file of files) {
-        try {
-          const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
-          const qrTexts = isPdf ? await decodeQrFromPdf(file) : await decodeQrFromImage(file)
-          const selectedQrTexts = selectInvoiceQrCandidates(qrTexts)
-          const fileFields = selectedQrTexts.map((qrText) => {
-            const result = parseInvoiceQr(qrText)
-            qrErrors.push(...result.errors.map((message) => `${file.name}: ${message}`))
-            qrWarnings.push(...result.warnings.map((message) => `${file.name}: ${message}`))
-            return result.fields
-          })
-          parsedFields.push(fileFields.length ? fileFields : [{ raw: {} }])
-        } catch (error) {
-          console.error(`Não foi possível ler o QR de ${file.name}:`, error)
-          parsedFields.push([{ raw: {} }])
-        }
-      }
-
-      const manualIndexes = parsedFields.flatMap((fields, index) =>
-        fields.length === 1 && !hasRequiredInvoiceDetails(fields[0]) ? [index] : [],
-      )
-      setInvoiceQrFields(parsedFields)
-      setManualInvoiceIndexes(manualIndexes)
-      setShowManualInvoiceDialog(manualIndexes.length > 0)
-      setQrValidation({ errors: qrErrors, warnings: qrWarnings })
-      setFileReadError(manualIndexes.length
-        ? 'Não foi possível ler todos os dados necessários por QR. Completa-os na janela que abriu.'
-        : '')
-
-      const nifs = [...new Set(
-        parsedFields.flat()
-          .map((fields) => normalizeNif(fields.nif ?? ''))
-          .filter((nif) => /^\d{9}$/.test(nif)),
-      )]
-      const knownSuppliers: Record<string, string> = {}
-      const workspace = loadWorkspaceConfig()
-
-      if (workspace) {
-        const supplierRows = await loadSupplierRows(workspace.spreadsheetId)
-        for (const supplier of supplierRows) {
-          knownSuppliers[normalizeNif(supplier.nif)] = supplier.supplier
-        }
-      }
-
-      for (const invoice of invoices) {
-        const nifKey = invoice.nif ? normalizeNif(invoice.nif) : ''
-        if (nifKey && invoice.supplier && !knownSuppliers[nifKey]) {
-          knownSuppliers[nifKey] = invoice.supplier
-        }
-      }
-
-      setSupplierLookup(knownSuppliers)
-      const missingNifs = nifs.filter((nif) => !knownSuppliers[nif])
-      if (missingNifs.length && !workspace) {
-        setSupplierLookupError('Configura o Google Workspace para adicionar novos fornecedores à lista.')
-      } else {
-        setNewSuppliers(missingNifs.map((nif) => ({ nif, supplier: '' })))
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Não foi possível carregar a lista de fornecedores.'
-      setSupplierLookupError(message)
-      setWorkspaceError(message)
-    } finally {
-      setIsParsingFiles(false)
-    }
+    setWorkspaceSuccess('')
+    void processInvoiceQueue(files)
+      .catch((error: unknown) => {
+        console.error('Erro inesperado ao processar a fila de faturas:', error)
+        setWorkspaceError(
+          error instanceof Error ? `A fila foi interrompida: ${error.message}` : 'A fila de faturas foi interrompida.',
+        )
+        setWorkspaceSuccess('')
+      })
+      .finally(() => {
+        setIsParsingFiles(false)
+        setSavingToGoogle(false)
+        setInvoiceQrFields([])
+        setManualInvoiceIndexes([])
+        setShowManualInvoiceDialog(false)
+        setNewSuppliers([])
+        setSupplierLookupError('')
+        setQueueProgress(null)
+        setCurrentQueueFileName('')
+        setIsProcessingQueue(false)
+        queueActiveRef.current = false
+      })
   }
 
   const handleSaveNewSuppliers = async () => {
@@ -540,7 +812,13 @@ function App() {
 
     const workspace = loadWorkspaceConfig()
     if (!workspace) {
-      setSupplierLookupError('Configura o Google Workspace para guardar os fornecedores.')
+      const message = 'Configura o Google Workspace para guardar os fornecedores.'
+      setSupplierLookupError(message)
+      setWorkspaceError(message)
+      const resolve = supplierResolverRef.current
+      supplierResolverRef.current = null
+      setNewSuppliers([])
+      resolve?.({ suppliers: [], error: message })
       return
     }
 
@@ -555,25 +833,33 @@ function App() {
       setNewSuppliers([])
       setSupplierLookupError('')
       setWorkspaceSuccess(`${suppliers.length} fornecedor(es) adicionado(s) à lista.`)
+      const resolve = supplierResolverRef.current
+      supplierResolverRef.current = null
+      resolve?.({ suppliers })
     } catch (error) {
       console.error('Erro ao guardar fornecedores:', error)
-      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível guardar os fornecedores.')
+      const message = error instanceof Error ? error.message : 'Não foi possível guardar os fornecedores.'
+      setWorkspaceError(message)
+      const resolve = supplierResolverRef.current
+      supplierResolverRef.current = null
+      setNewSuppliers([])
+      resolve?.({ suppliers: [], error: message })
     } finally {
       setSavingSuppliers(false)
     }
   }
 
   const handleCancelSupplierEntry = () => {
-    setInvoiceFiles([])
-    setInvoiceQrFields([])
-    setManualInvoiceIndexes([])
+    const resolveManual = manualInvoiceResolverRef.current
+    const resolveSupplier = supplierResolverRef.current
+    manualInvoiceResolverRef.current = null
+    supplierResolverRef.current = null
     setShowManualInvoiceDialog(false)
-    setSupplierLookup({})
     setNewSuppliers([])
     setSupplierLookupError('')
-    setQrValidation({ errors: [], warnings: [] })
-    setFileReadError('')
     setWorkspaceError('')
+    resolveManual?.(null)
+    resolveSupplier?.(null)
   }
 
   const updateManualInvoiceField = (
@@ -582,18 +868,14 @@ function App() {
     value: string,
   ) => {
     setInvoiceQrFields((current) =>
-      current.map((fields, fieldsIndex) =>
-        fieldsIndex === index
-          ? fields.map((entry, entryIndex) => entryIndex === 0 ? { ...entry, [field]: value } : entry)
-          : fields,
-      ),
+      current.map((fields, fieldsIndex) => fieldsIndex === index ? { ...fields, [field]: value } : fields),
     )
     setWorkspaceError('')
   }
 
   const handleManualInvoiceDialogContinue = () => {
     if (manualInvoiceIndexes.some((index) =>
-      !hasRequiredInvoiceDetails(invoiceQrFields[index]?.[0] ?? { raw: {} }),
+      !hasRequiredInvoiceDetails(invoiceQrFields[index] ?? { raw: {} }),
     )) {
       setShowManualInvoiceDialog(true)
       setWorkspaceError('Preenche o NIF do fornecedor, o número da fatura e a data de emissão em cada ficheiro.')
@@ -602,6 +884,9 @@ function App() {
 
     setShowManualInvoiceDialog(false)
     setWorkspaceError('')
+    const resolve = manualInvoiceResolverRef.current
+    manualInvoiceResolverRef.current = null
+    resolve?.(invoiceQrFields)
   }
 
   useEffect(() => {
@@ -703,220 +988,6 @@ function App() {
         </section>
       </main>
     )
-  }
-
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-
-    if (!invoiceFiles.length) {
-      setWorkspaceError('Seleciona pelo menos um ficheiro de fatura antes de enviar.')
-      return
-    }
-    if (isParsingFiles) return
-    if (supplierLookupError) {
-      setWorkspaceError(supplierLookupError)
-      return
-    }
-    if (newSuppliers.length) {
-      setWorkspaceError('Adiciona os novos fornecedores à lista antes de enviar as faturas.')
-      return
-    }
-    if (invoiceQrFields.length !== invoiceFiles.length) {
-      setWorkspaceError('A leitura dos ficheiros ainda não terminou. Tenta novamente.')
-      return
-    }
-    if (manualInvoiceIndexes.some((index) =>
-      !hasRequiredInvoiceDetails(invoiceQrFields[index]?.[0] ?? { raw: {} }),
-    )) {
-      setWorkspaceError('Preenche o NIF do fornecedor, o número da fatura e a data de emissão em cada ficheiro.')
-      return
-    }
-
-    const unresolvedNifs = [...new Set(
-      invoiceQrFields.flat()
-        .map((fields) => normalizeNif(fields.nif ?? ''))
-        .filter((nif) => /^\d{9}$/.test(nif) && !supplierLookup[nif]),
-    )]
-    if (unresolvedNifs.length) {
-      const workspace = loadWorkspaceConfig()
-      if (!workspace) {
-        const message = 'Configura o Google Workspace para adicionar novos fornecedores à lista.'
-        setSupplierLookupError(message)
-        setWorkspaceError(message)
-        return
-      }
-      setNewSuppliers(unresolvedNifs.map((nif) => ({ nif, supplier: '' })))
-      return
-    }
-
-    setSavingToGoogle(true)
-    setWorkspaceError('')
-    setWorkspaceSuccess('')
-
-    let nextInvoices = [...invoices]
-    const savedInvoices: Invoice[] = []
-    const uploadedDriveFiles: { name: string; url: string }[] = []
-    const insertedDuplicateFiles: string[] = []
-    const skippedDuplicateFiles: string[] = []
-    let processedFileCount = 0
-
-    try {
-      const workspace = loadWorkspaceConfig()
-      if (!workspace && !driveWorkbook) {
-        throw new Error('Importa uma folha Excel do Drive ou configura o Google Workspace antes de guardar.')
-      }
-
-      const invoiceFolderId = await ensureInvoiceFolder(workspace)
-
-      for (const [fileIndex, file] of invoiceFiles.entries()) {
-        const fieldsForFile = invoiceQrFields[fileIndex]?.length
-          ? invoiceQrFields[fileIndex]
-          : [{ raw: {} }]
-        const fileReference = file.name.replace(/\.[^.]+$/, '').trim()
-        const invoicesForDuplicateCheck: Array<Pick<Invoice, 'ref' | 'supplier' | 'date' | 'amount'>> =
-          nextInvoices.map(({ ref, supplier, date, amount }) => ({ ref, supplier, date, amount }))
-        const acceptedCandidates: Array<{
-          fields: InvoiceQrFields
-          ref: string
-          supplier: string
-          date: string
-          amount: number
-          duplicateMatch: ReturnType<typeof findDuplicateInvoice>
-        }> = []
-
-        for (const fields of fieldsForFile) {
-          const ref = fields.documentNumber?.trim() || fileReference || 'Fatura sem referência'
-          const supplier = supplierLookup[normalizeNif(fields.nif ?? '')] || 'Por identificar'
-          const date = fields.date || new Date().toISOString().slice(0, 10)
-          const amount = fields.amount ?? 0
-          const duplicateMatch = findDuplicateInvoice(invoicesForDuplicateCheck, { ref, supplier, date, amount })
-
-          if (duplicateMatch) {
-            const duplicateReference = duplicateMatch.ref || duplicateMatch.supplier || 'sem referência'
-            const shouldInsert = window.confirm(
-              `Já existe uma fatura semelhante (${duplicateReference}). Queres inseri-la mesmo assim?`,
-            )
-            if (!shouldInsert) {
-              skippedDuplicateFiles.push(`${file.name} (${ref})`)
-              continue
-            }
-          }
-
-          acceptedCandidates.push({ fields, ref, supplier, date, amount, duplicateMatch })
-          invoicesForDuplicateCheck.push({ ref, supplier, date, amount })
-        }
-
-        if (!acceptedCandidates.length) {
-          processedFileCount += 1
-          continue
-        }
-
-        const extensionStart = file.name.lastIndexOf('.')
-        const extension = extensionStart > 0 ? file.name.slice(extensionStart) : ''
-        const firstCandidate = acceptedCandidates[0]
-        const fileName = `${sanitizeFileNamePart(firstCandidate.supplier)} - ${sanitizeFileNamePart(firstCandidate.ref)} - ${firstCandidate.date}${extension}`
-        const uploaded = await uploadFileToDrive(
-          file,
-          fileName,
-          invoiceFolderId,
-          file.type || 'application/octet-stream',
-        )
-        uploadedDriveFiles.push({
-          name: uploaded.name,
-          url: uploaded.webViewLink || `https://drive.google.com/open?id=${uploaded.id}`,
-        })
-
-        const fileInvoices = acceptedCandidates.map(({ fields, ref, supplier, date, amount, duplicateMatch }, index) => ({
-          id: globalThis.crypto?.randomUUID?.() ?? `INV-${Date.now()}-${fileIndex}-${index}`,
-          ref,
-          supplier,
-          date,
-          status: duplicateMatch ? 'Duplicada' as const : 'Pendente' as const,
-          amount,
-          fileName,
-          fileLink: uploaded.webViewLink,
-          nif: fields.nif,
-          documentType: fields.documentType,
-          atcud: fields.atcud,
-          base: fields.base === undefined ? '' : String(fields.base),
-          iva: fields.iva === undefined ? '' : String(fields.iva),
-        }))
-
-        if (driveWorkbook) {
-          const candidateInvoices = [...fileInvoices, ...nextInvoices]
-          await persistDriveWorkbookRows(driveWorkbook, candidateInvoices, user.name)
-          nextInvoices = candidateInvoices
-          savedInvoices.push(...fileInvoices)
-          acceptedCandidates.forEach(({ duplicateMatch }) => {
-            if (duplicateMatch) insertedDuplicateFiles.push(file.name)
-          })
-        } else if (workspace) {
-          for (const [candidateIndex, invoice] of fileInvoices.entries()) {
-            const fields = acceptedCandidates[candidateIndex].fields
-            await appendInvoiceRow(workspace.spreadsheetId, [
-              fileName,
-              uploaded.webViewLink,
-              invoice.date,
-              invoice.amount,
-              'Não',
-              '',
-              '',
-              fields.nif ?? '',
-              invoice.supplier,
-              fields.documentType ?? '',
-              invoice.ref,
-              fields.atcud ?? '',
-              fields.base ?? '',
-              fields.iva ?? '',
-              user.name,
-              '',
-              '',
-              'upload',
-              new Date().toISOString(),
-              'Não',
-            ])
-            nextInvoices = [invoice, ...nextInvoices]
-            savedInvoices.push(invoice)
-            if (acceptedCandidates[candidateIndex].duplicateMatch) insertedDuplicateFiles.push(file.name)
-          }
-        }
-
-        processedFileCount += 1
-      }
-
-      setInvoices(nextInvoices)
-      setInvoiceFiles([])
-      setInvoiceQrFields([])
-      setManualInvoiceIndexes([])
-      setShowManualInvoiceDialog(false)
-      setSupplierLookup({})
-      setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
-      setWorkspaceSuccess(savedInvoices.length
-        ? `${savedInvoices.length} fatura(s) guardada(s) em Faturas/Faturas.`
-        : 'Nenhuma fatura foi inserida.')
-    } catch (error) {
-      console.error('Erro ao guardar no Google:', error)
-      setInvoices(nextInvoices)
-      setInvoiceFiles(invoiceFiles.slice(processedFileCount))
-      setInvoiceQrFields(invoiceQrFields.slice(processedFileCount))
-      setManualInvoiceIndexes((current) =>
-        current.filter((index) => index >= processedFileCount).map((index) => index - processedFileCount),
-      )
-      if (savedInvoices.length) {
-        setLastUploadedDriveFile(uploadedDriveFiles.at(-1) ?? null)
-      }
-      const errorMessage = error instanceof Error ? error.message : 'Não foi possível guardar os ficheiros no Google.'
-      setWorkspaceError(savedInvoices.length
-        ? `${savedInvoices.length} fatura(s) foram guardadas antes do erro. ${errorMessage}`
-        : errorMessage)
-    } finally {
-      const duplicateMessages = [
-        insertedDuplicateFiles.length && `Inseridas como duplicadas: ${insertedDuplicateFiles.join(', ')}`,
-        skippedDuplicateFiles.length && `Ignoradas: ${skippedDuplicateFiles.join(', ')}`,
-      ].filter(Boolean)
-      setDuplicateWarning(duplicateMessages.join('. '))
-      setSavingToGoogle(false)
-    }
   }
 
   const handleStatusChange = (id: string, nextStatus: InvoiceStatus) => {
@@ -1065,6 +1136,7 @@ function App() {
   }
 
   const handleWorkspaceChange = (event: ChangeEvent<HTMLSelectElement>) => {
+    if (queueActiveRef.current) return
     const workspaceId = event.target.value
     selectWorkspaceConfig(workspaceId)
     setSelectedWorkspaceId(workspaceId)
@@ -1078,7 +1150,6 @@ function App() {
     setInvoices([])
     setSearchTerm('')
     setStatusFilter('Todas')
-    setInvoiceFiles([])
     setInvoiceQrFields([])
     setManualInvoiceIndexes([])
     setShowManualInvoiceDialog(false)
@@ -1090,6 +1161,7 @@ function App() {
   }
 
   const handleRefreshWorkspaces = async () => {
+    if (queueActiveRef.current) return
     setRefreshingWorkspaces(true)
     setWorkspaceError('')
     setWorkspaceSuccess('')
@@ -1109,6 +1181,7 @@ function App() {
   }
 
   const handleCreateWorkspace = async () => {
+    if (queueActiveRef.current) return
     const structureName = newWorkspaceName.trim()
     if (!structureName) {
       setWorkspaceError('Indica o nome da nova estrutura.')
@@ -1132,7 +1205,6 @@ function App() {
       setInvoices([])
       setSearchTerm('')
       setStatusFilter('Todas')
-      setInvoiceFiles([])
       setInvoiceQrFields([])
       setManualInvoiceIndexes([])
       setShowManualInvoiceDialog(false)
@@ -1352,7 +1424,7 @@ function App() {
           <p className="card-label">Conta Google</p>
           <strong>{user.name}</strong>
           <span>{user.email}</span>
-          <button type="button" className="account-button" onClick={handleSignOut} disabled={savingToGoogle}>
+          <button type="button" className="account-button" onClick={handleSignOut} disabled={savingToGoogle || isProcessingQueue}>
             Terminar sessão
           </button>
         </div>
@@ -1370,7 +1442,7 @@ function App() {
               <select
                 value={selectedWorkspaceId}
                 onChange={handleWorkspaceChange}
-                disabled={workspaceLoading || refreshingWorkspaces || savingToGoogle || isParsingFiles || savingSuppliers}
+                disabled={workspaceLoading || refreshingWorkspaces || savingToGoogle || isParsingFiles || savingSuppliers || isProcessingQueue}
               >
                 {workspaceConfigs.map((workspace) => (
                   <option key={workspace.id} value={workspace.id}>{workspace.name}</option>
@@ -1384,7 +1456,7 @@ function App() {
             type="button"
             className="account-button"
             onClick={handleRefreshWorkspaces}
-            disabled={workspaceLoading || refreshingWorkspaces || savingToGoogle || isParsingFiles || savingSuppliers}
+            disabled={workspaceLoading || refreshingWorkspaces || savingToGoogle || isParsingFiles || savingSuppliers || isProcessingQueue}
           >
             {refreshingWorkspaces ? 'A atualizar…' : 'Atualizar estruturas'}
           </button>
@@ -1396,7 +1468,7 @@ function App() {
                 setWorkspaceError('')
                 setShowCreateWorkspaceDialog(true)
               }}
-              disabled={workspaceLoading || refreshingWorkspaces || savingToGoogle || isParsingFiles || savingSuppliers}
+              disabled={workspaceLoading || refreshingWorkspaces || savingToGoogle || isParsingFiles || savingSuppliers || isProcessingQueue}
             >
               Criar nova estrutura
             </button>
@@ -1671,16 +1743,24 @@ function App() {
               </div>
             </div>
 
-            <form ref={formRef} className="invoice-form" onSubmit={handleSubmit}>
+            <form ref={formRef} className="invoice-form">
               <div className="field-grid">
                 <div className="compact-actions">
                   <button
                     type="button"
                     className="secondary-button"
                     onClick={() => fileInputRef.current?.click()}
-                    disabled={savingToGoogle || isParsingFiles || savingSuppliers || newSuppliers.length > 0}
+                    disabled={isProcessingQueue || savingToGoogle || isParsingFiles || savingSuppliers || workspaceLoading || refreshingWorkspaces}
                   >
-                    Escolher ficheiros
+                    {isProcessingQueue
+                      ? isParsingFiles
+                        ? 'A ler QR…'
+                        : savingSuppliers
+                          ? 'A guardar fornecedor…'
+                          : savingToGoogle
+                            ? 'A guardar fatura…'
+                            : 'A processar ficheiros…'
+                      : 'Escolher ficheiros'}
                   </button>
                 </div>
 
@@ -1689,21 +1769,37 @@ function App() {
                   type="file"
                   accept="image/*,.pdf"
                   multiple
-                  disabled={savingToGoogle || isParsingFiles || savingSuppliers || newSuppliers.length > 0}
+                  disabled={isProcessingQueue || savingToGoogle || isParsingFiles || savingSuppliers || workspaceLoading || refreshingWorkspaces}
                   className="sr-only"
                   onChange={handleImageUpload}
                 />
 
-                {invoiceFiles.length > 0 && (
-                  <div className="selected-file-name">
-                    <p>
-                      {invoiceFiles.length === 1
-                        ? '1 ficheiro selecionado:'
-                        : `${invoiceFiles.length} ficheiros selecionados:`}
-                    </p>
+                {queueProgress && (
+                  <div className="upload-queue-progress" role="status">
+                    <strong>Ficheiro {queueProgress.current} de {queueProgress.total}</strong>
+                    <span>{queueProgress.fileName}</span>
+                    <progress
+                      value={queueProgress.current}
+                      max={queueProgress.total}
+                      aria-label={`Ficheiro ${queueProgress.current} de ${queueProgress.total}`}
+                    />
+                  </div>
+                )}
+
+                {queueResults.length > 0 && (
+                  <div className="upload-queue-results" role="status">
+                    <strong>Resultado do processamento</strong>
                     <ul>
-                      {invoiceFiles.map((file, index) => (
-                        <li key={`${file.name}-${index}`}>{file.name}</li>
+                      {queueResults.map((result, index) => (
+                        <li key={`${result.fileName}-${index}`} className={`queue-result-${result.status}`}>
+                          <span>{result.fileName}</span>
+                          <small>
+                            <strong>
+                              {result.status === 'saved' ? 'Gravado.' : result.status === 'skipped' ? 'Ignorado.' : 'Erro.'}
+                            </strong>
+                            {' '}{result.message}
+                          </small>
+                        </li>
                       ))}
                     </ul>
                   </div>
@@ -1733,26 +1829,9 @@ function App() {
 
                 <p>
                   {isParsingFiles
-                    ? 'A preparar os ficheiros selecionados…'
-                    : 'Seleciona uma imagem ou PDF. Os dados detetados por QR são preenchidos automaticamente.'}
+                    ? `A preparar ${currentQueueFileName}…`
+                    : 'Seleciona uma ou várias imagens ou PDFs. Cada ficheiro será processado e gravado antes do seguinte.'}
                 </p>
-              </div>
-
-              <div className="form-actions">
-                <button
-                  type="submit"
-                  className="primary-button full-width"
-                  disabled={
-                    savingToGoogle ||
-                    isParsingFiles ||
-                    savingSuppliers ||
-                    Boolean(supplierLookupError) ||
-                    newSuppliers.length > 0 ||
-                    !invoiceFiles.length
-                  }
-                >
-                  {savingToGoogle ? 'A enviar ficheiros…' : 'Enviar faturas'}
-                </button>
               </div>
             </form>
 
@@ -1764,16 +1843,19 @@ function App() {
           <section className="supplier-modal" role="dialog" aria-modal="true" aria-labelledby="manual-invoice-modal-title">
             <p className="eyebrow">Leitura do QR</p>
             <h2 id="manual-invoice-modal-title">Completar dados da fatura</h2>
-            <p>Preenche o NIF do fornecedor, o número da fatura e a data de emissão para cada ficheiro indicado.</p>
+            <p>Ficheiro: {currentQueueFileName}. Preenche o NIF, o número da fatura e a data de emissão.</p>
             <div className="supplier-modal-fields">
               {manualInvoiceIndexes.map((index) => {
-                const file = invoiceFiles[index]
-                const fields = invoiceQrFields[index]?.[0]
-                if (!file || !fields) return null
+                const fields = invoiceQrFields[index]
+                if (!fields) return null
 
                 return (
-                  <div key={`${file.name}-${index}`} className="manual-invoice-entry">
-                    <strong>{file.name}</strong>
+                  <div key={`${currentQueueFileName}-${index}`} className="manual-invoice-entry">
+                    <strong>
+                      {manualInvoiceIndexes.length > 1
+                        ? `QR ${index + 1} — ${currentQueueFileName}`
+                        : currentQueueFileName}
+                    </strong>
                     <label className="field">
                       <span>NIF do fornecedor</span>
                       <input
@@ -1818,7 +1900,7 @@ function App() {
                 onClick={handleCancelSupplierEntry}
                 disabled={isParsingFiles}
               >
-                Cancelar envio
+                Ignorar ficheiro
               </button>
               <button
                 type="button"
@@ -1827,7 +1909,7 @@ function App() {
                 disabled={
                   isParsingFiles ||
                   manualInvoiceIndexes.some((index) =>
-                    !hasRequiredInvoiceDetails(invoiceQrFields[index]?.[0] ?? { raw: {} }))
+                    !hasRequiredInvoiceDetails(invoiceQrFields[index] ?? { raw: {} }))
                 }
               >
                 Continuar
@@ -1841,7 +1923,7 @@ function App() {
           <section className="supplier-modal" role="dialog" aria-modal="true" aria-labelledby="supplier-modal-title">
             <p className="eyebrow">Novo fornecedor</p>
             <h2 id="supplier-modal-title">Associar NIF a fornecedor</h2>
-            <p>Indica o nome de cada fornecedor para o adicionar à lista.</p>
+            <p>Ficheiro: {currentQueueFileName}. Indica o nome de cada fornecedor para continuar.</p>
             <div className="supplier-modal-fields">
               {newSuppliers.map((entry, index) => (
                 <label key={entry.nif} className="field">
@@ -1869,7 +1951,7 @@ function App() {
                 onClick={handleCancelSupplierEntry}
                 disabled={savingSuppliers}
               >
-                Cancelar envio
+                Ignorar ficheiro
               </button>
               <button
                 type="button"
