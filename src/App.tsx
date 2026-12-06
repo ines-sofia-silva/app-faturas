@@ -1007,48 +1007,6 @@ function App() {
 
   }
 
-  const handleDeleteInvoice = (id: string) => {
-    const invoiceToDelete = invoices.find((invoice) => invoice.id === id)
-
-    if (!invoiceToDelete) {
-      return
-    }
-
-    const confirmed = window.confirm(`Tem a certeza que deseja remover a fatura ${invoiceToDelete.ref}?`)
-
-    if (!confirmed) {
-      return
-    }
-
-    setInvoices((current) => current.filter((invoice) => invoice.id !== id))
-  }
-
-  const updateInvoiceField = (
-    id: string,
-    field: 'nif' | 'ref' | 'supplier' | 'date' | 'status' | 'amount',
-    value: string | InvoiceStatus | number,
-  ) => {
-    setInvoices((current) =>
-      current.map((invoice) => {
-        if (invoice.id !== id) {
-          return invoice
-        }
-
-        if (field === 'amount') {
-          return {
-            ...invoice,
-            amount: Number(value) || 0,
-          }
-        }
-
-        return {
-          ...invoice,
-          [field]: value,
-        }
-      }),
-    )
-  }
-
   const handleExport = async () => {
     const headers = [
       'Nome',
@@ -1606,52 +1564,15 @@ function App() {
                         key={invoice.id}
                         className={`status-row-${getStatusClassName(invoice.status)}`}
                       >
-                        <td data-label="Fornecedor">
-                          <input
-                            className="inline-edit-input"
-                            type="text"
-                            value={invoice.supplier}
-                            onChange={(event) => updateInvoiceField(invoice.id, 'supplier', event.target.value)}
-                            aria-label={`Nome do fornecedor da fatura ${invoice.ref}`}
-                          />
-                        </td>
-                        <td data-label="Emissão">
-                          <input
-                            className="inline-edit-input"
-                            type="date"
-                            value={invoice.date}
-                            onChange={(event) => updateInvoiceField(invoice.id, 'date', event.target.value)}
-                            aria-label={`Data de emissão da fatura ${invoice.ref}`}
-                          />
-                        </td>
-                        <td data-label="Valor (€)">
-                          <div className="amount-actions">
-                            <input
-                              className="inline-edit-input amount-input"
-                              type="number"
-                              min="0.01"
-                              step="0.01"
-                              value={invoice.amount}
-                              onChange={(event) => updateInvoiceField(invoice.id, 'amount', Number(event.target.value))}
-                              aria-label={`Valor da fatura ${invoice.ref}`}
-                            />
-                            <button
-                              type="button"
-                              className="delete-button"
-                              onClick={() => handleDeleteInvoice(invoice.id)}
-                              aria-label={`Remover fatura ${invoice.ref}`}
-                            >
-                              ×
-                            </button>
-                          </div>
-                        </td>
+                        <td data-label="Fornecedor">{invoice.supplier || '—'}</td>
+                        <td data-label="Emissão">{invoice.date ? formatDate(invoice.date) : '—'}</td>
+                        <td data-label="Valor (€)">{formatCurrency(invoice.amount)}</td>
                         <td data-label="Estado">
                           <select
                             className="status-select"
                             value={invoice.status}
                             onChange={(event) => {
                               const nextStatus = event.target.value as InvoiceStatus
-                              updateInvoiceField(invoice.id, 'status', nextStatus)
                               handleStatusChange(invoice.id, nextStatus)
                             }}
                             aria-label={`Alterar estado da fatura ${invoice.ref}`}
@@ -1704,24 +1625,8 @@ function App() {
                             )}
                           </div>
                         </td>
-                        <td data-label="NIF">
-                          <input
-                            className="inline-edit-input"
-                            type="text"
-                            value={invoice.nif ?? ''}
-                            onChange={(event) => updateInvoiceField(invoice.id, 'nif', event.target.value)}
-                            aria-label={`NIF do fornecedor ${invoice.supplier}`}
-                          />
-                        </td>
-                        <td data-label="N.º da fatura">
-                          <input
-                            className="inline-edit-input"
-                            type="text"
-                            value={invoice.ref}
-                            onChange={(event) => updateInvoiceField(invoice.id, 'ref', event.target.value)}
-                            aria-label="Número da fatura"
-                          />
-                        </td>
+                        <td data-label="NIF">{invoice.nif || '—'}</td>
+                        <td data-label="N.º da fatura">{invoice.ref || '—'}</td>
                         <td data-label="Tipo doc.">{invoice.documentType || '—'}</td>
                         <td data-label="Base (€)">{invoice.base || '—'}</td>
                         <td data-label="IVA (€)">{invoice.iva || '—'}</td>

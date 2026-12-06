@@ -1,6 +1,7 @@
 .app-shell {
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
   min-height: 100vh;
   background: #f5f7fb;
 }
@@ -8,10 +9,11 @@
 .sidebar {
   background: #111827;
   color: #f9fafb;
-  padding: 32px 22px;
+  padding: 14px 28px;
   display: flex;
-  flex-direction: column;
-  gap: 28px;
+  flex-direction: row;
+  align-items: center;
+  gap: 16px;
 }
 
 .brand-block {
@@ -77,14 +79,96 @@
 }
 
 .sidebar-card {
-  margin-top: 0;
+  flex: 1 1 0;
+  min-width: 0;
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid rgba(148, 163, 184, 0.2);
-  border-radius: 16px;
-  padding: 18px 16px;
+  border-radius: 12px;
+  padding: 8px 10px;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.sidebar > .sidebar-card:nth-child(2) {
+  flex: 0 1 420px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "label label"
+    "name action"
+    "email action";
+  align-items: center;
+  gap: 4px 12px;
+}
+
+.sidebar > .sidebar-card:nth-child(3) {
+  flex: 1 1 600px;
+  display: grid;
+  grid-template-columns: minmax(220px, 360px) max-content max-content;
+  grid-template-areas:
+    "label label label"
+    "active active active"
+    "selector refresh create";
+  align-items: center;
+  justify-content: start;
+  gap: 4px 8px;
+}
+
+.sidebar > .sidebar-card:nth-child(2) > .card-label,
+.sidebar > .sidebar-card:nth-child(3) > .card-label {
+  grid-area: label;
+}
+
+.sidebar > .sidebar-card:nth-child(2) > strong {
+  grid-area: name;
+}
+
+.sidebar > .sidebar-card:nth-child(2) > span {
+  grid-area: email;
+}
+
+.sidebar > .sidebar-card:nth-child(2) > .account-button {
+  grid-area: action;
+  justify-self: end;
+}
+
+.sidebar > .sidebar-card:nth-child(3) > strong {
+  grid-area: active;
+}
+
+.sidebar > .sidebar-card:nth-child(3) > .workspace-selector {
+  grid-area: selector;
+  display: flex;
+  align-items: center;
+  min-width: 0;
   gap: 8px;
+}
+
+.sidebar > .sidebar-card:nth-child(3) > .workspace-selector > span {
+  white-space: nowrap;
+}
+
+.sidebar > .sidebar-card:nth-child(3) > .account-button:first-of-type {
+  grid-area: refresh;
+}
+
+.sidebar > .sidebar-card:nth-child(3) > .account-button:last-of-type {
+  grid-area: create;
+}
+
+.sidebar > .sidebar-card:nth-child(3) > .workspace-error,
+.sidebar > .sidebar-card:nth-child(3) > .workspace-success,
+.sidebar > .sidebar-card:nth-child(3) > .drive-file-link {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.sidebar-card .account-button {
+  margin: 0;
+  padding: 6px 8px;
+  font-size: 0.78rem;
 }
 
 .card-label {
@@ -96,28 +180,32 @@
 }
 
 .sidebar-card strong {
-  font-size: 16px;
+  font-size: 0.84rem;
+  line-height: 1.2;
 }
 
 .sidebar-card span {
   color: #c4d2e3;
-  font-size: 14px;
+  font-size: 0.75rem;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
 }
 
-.workspace-selector {
+.sidebar-card .workspace-selector {
   display: grid;
-  gap: 8px;
+  gap: 4px;
   color: #c4d2e3;
   font-size: 0.78rem;
 }
 
 .workspace-selector select {
   width: 100%;
+  min-width: 0;
   border: 1px solid rgba(148, 163, 184, 0.35);
   border-radius: 8px;
   background: #0f172a;
   color: #e2e8f0;
-  padding: 9px 10px;
+  padding: 6px 8px;
   font: inherit;
 }
 
@@ -266,12 +354,6 @@ table {
 .invoice-table th:nth-child(11) { width: 80px; }
 .invoice-table th:nth-child(12) { width: 150px; }
 .invoice-table th:nth-child(13) { width: 130px; }
-
-.invoice-table .inline-edit-input {
-  min-width: 0;
-  padding: 6px;
-  font-size: 0.75rem;
-}
 
 .invoice-table .status-select {
   min-width: 0;
@@ -612,29 +694,6 @@ td {
   cursor: pointer;
 }
 
-.amount-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.inline-edit-input {
-  width: 100%;
-  min-width: 90px;
-  border: 1px solid #d7e1ee;
-  border-radius: 8px;
-  background: #ffffff;
-  color: #0f172a;
-  padding: 7px 8px;
-  font: inherit;
-  box-sizing: border-box;
-}
-
-.amount-input {
-  min-width: 90px;
-}
-
 .invoice-row-actions {
   display: flex;
   flex-direction: column;
@@ -689,42 +748,12 @@ td {
   background: rgba(254, 240, 138, 0.55);
 }
 
-.status-row-pendente .inline-edit-input,
 .status-row-pendente .status-select {
   background: rgba(254, 226, 226, 0.55);
 }
 
-.status-row-duplicada .inline-edit-input,
 .status-row-duplicada .status-select {
   background: rgba(254, 240, 138, 0.45);
-}
-
-.delete-button {
-  width: 24px;
-  height: 24px;
-  border: none;
-  background: transparent;
-  color: #b91c1c;
-  border-radius: 999px;
-  font-size: 1.45rem;
-  font-weight: 700;
-  line-height: 1;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  transition: background-color 0.2s ease, color 0.2s ease, transform 0.2s ease;
-}
-
-.delete-button:hover {
-  background: rgba(185, 28, 28, 0.08);
-  color: #7f1d1d;
-}
-
-.delete-button:focus-visible {
-  outline: 2px solid rgba(185, 28, 28, 0.35);
-  outline-offset: 2px;
 }
 
 .small-button {
@@ -802,7 +831,7 @@ td {
 }
 
 .account-button {
-  margin-top: 8px;
+  margin-top: 0;
   border: 1px solid rgba(148, 163, 184, 0.35);
   border-radius: 8px;
   background: transparent;
@@ -845,7 +874,31 @@ td {
   }
 
   .sidebar {
+    flex-direction: column;
+    align-items: stretch;
     padding: 22px 18px 18px;
+  }
+
+  .sidebar-card {
+    flex: initial;
+    padding: 8px 10px;
+  }
+
+  .sidebar > .sidebar-card:nth-child(2),
+  .sidebar > .sidebar-card:nth-child(3) {
+    flex: initial;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+
+  .sidebar > .sidebar-card:nth-child(3) > .workspace-selector {
+    display: grid;
+  }
+
+  .sidebar-card .account-button {
+    margin-left: 0;
   }
 
   .summary-grid,
@@ -901,13 +954,24 @@ td {
 
   .summary-card {
     min-width: 0;
-    gap: 6px;
-    padding: 14px 12px;
-    border-radius: 14px;
+    gap: 3px;
+    padding: 10px;
+    border-radius: 12px;
+  }
+
+  .summary-card span {
+    font-size: 0.75rem;
+    line-height: 1.2;
   }
 
   .summary-card strong {
-    font-size: clamp(1.35rem, 7vw, 1.8rem);
+    font-size: clamp(1.2rem, 6vw, 1.5rem);
+    line-height: 1.1;
+  }
+
+  .summary-card small {
+    font-size: 0.68rem;
+    line-height: 1.2;
   }
 
   .content-grid {
@@ -958,22 +1022,9 @@ td {
     white-space: normal;
   }
 
-  .invoice-table .inline-edit-input {
-    min-width: 0;
-    width: 100%;
-  }
-
   .invoice-table .status-select {
     min-height: 40px;
     margin: 0;
-  }
-
-  .amount-actions {
-    gap: 4px;
-  }
-
-  .amount-input {
-    min-width: 0;
   }
 
   .invoice-row-actions {
