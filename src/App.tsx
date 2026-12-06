@@ -327,6 +327,7 @@ function App() {
   const [fileReadError, setFileReadError] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('Todas')
+  const [monthFilter, setMonthFilter] = useState('')
   const [workspaceError, setWorkspaceError] = useState('')
   const [workspaceSuccess, setWorkspaceSuccess] = useState('')
   const [lastUploadedDriveFile, setLastUploadedDriveFile] = useState<{ name: string; url: string } | null>(null)
@@ -369,11 +370,31 @@ function App() {
     signOut()
   }
 
-  const summaryCards = useMemo(() => buildSummaryCards(invoices), [invoices])
+  const monthFilterOptions = useMemo(() => {
+    const months = new Set(
+      invoices
+        .map((invoice) => invoice.date.slice(0, 7))
+        .filter((month) => /^\d{4}-(0[1-9]|1[0-2])$/.test(month)),
+    )
+    if (monthFilter) months.add(monthFilter)
+
+    const formatter = new Intl.DateTimeFormat('pt-PT', { month: 'long', year: 'numeric' })
+    return [...months].sort((left, right) => right.localeCompare(left)).map((month) => {
+      const label = formatter.format(new Date(`${month}-01T00:00:00`))
+      return { value: month, label: label[0].toLocaleUpperCase('pt-PT') + label.slice(1) }
+    })
+  }, [invoices, monthFilter])
+  const monthFilteredInvoices = useMemo(
+    () => monthFilter
+      ? invoices.filter((invoice) => invoice.date.startsWith(monthFilter))
+      : invoices,
+    [invoices, monthFilter],
+  )
+  const summaryCards = useMemo(() => buildSummaryCards(monthFilteredInvoices), [monthFilteredInvoices])
   const visibleInvoices = useMemo(() => {
     const normalizedSearch = searchTerm.trim().toLowerCase()
 
-    const filtered = invoices.filter((invoice) => {
+    const filtered = monthFilteredInvoices.filter((invoice) => {
       const matchesSearch =
         normalizedSearch.length === 0 ||
         invoice.ref.toLowerCase().includes(normalizedSearch) ||
@@ -393,7 +414,7 @@ function App() {
 
       return (new Date(right.date).getTime() || 0) - (new Date(left.date).getTime() || 0)
     })
-  }, [invoices, searchTerm, statusFilter])
+  }, [monthFilteredInvoices, searchTerm, statusFilter])
   const decodeQrFromPdf = async (file: File): Promise<string[]> => {
     const readers = createQrReaders()
     const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise
@@ -1108,6 +1129,7 @@ function App() {
     setInvoices([])
     setSearchTerm('')
     setStatusFilter('Todas')
+    setMonthFilter('')
     setInvoiceQrFields([])
     setManualInvoiceIndexes([])
     setShowManualInvoiceDialog(false)
@@ -1163,6 +1185,7 @@ function App() {
       setInvoices([])
       setSearchTerm('')
       setStatusFilter('Todas')
+      setMonthFilter('')
       setInvoiceQrFields([])
       setManualInvoiceIndexes([])
       setShowManualInvoiceDialog(false)
@@ -1516,6 +1539,20 @@ function App() {
                   onChange={(event) => setSearchTerm(event.target.value)}
                   placeholder="Pesquisar por referência ou fornecedor"
                 />
+              </label>
+
+              <label className="month-filter">
+                <span>Mês e ano</span>
+                <select
+                  aria-label="Filtrar por mês e ano"
+                  value={monthFilter}
+                  onChange={(event) => setMonthFilter(event.target.value)}
+                >
+                  <option value="">Todos os meses</option>
+                  {monthFilterOptions.map((month) => (
+                    <option key={month.value} value={month.value}>{month.label}</option>
+                  ))}
+                </select>
               </label>
 
               <div className="filter-pills" aria-label="Filtrar por status">

@@ -649,6 +649,26 @@ td {
   flex: 1 1 220px;
 }
 
+.month-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #64748b;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.month-filter select {
+  min-width: 180px;
+  max-width: 100%;
+  border: 1px solid #d7e1ee;
+  border-radius: 8px;
+  background: #fff;
+  padding: 9px 10px;
+  color: #0f172a;
+  font: inherit;
+}
+
 .search-field input {
   width: 100%;
   border: 1px solid #d7e1ee;
@@ -991,6 +1011,15 @@ td {
 
   .search-field {
     flex: 1 1 auto;
+  }
+
+  .month-filter {
+    width: 100%;
+  }
+
+  .month-filter select {
+    flex: 1;
+    min-width: 0;
   }
 
   .filter-pills {
