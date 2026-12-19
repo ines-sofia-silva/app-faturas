@@ -16,13 +16,14 @@ import {
 import { useGoogleAuth } from './lib/googleAuth'
 import {
   appendInvoiceRow,
-  appendSupplierRows,
+  appendSharedSuppliers,
   clearGoogleAccessToken,
   downloadDriveFile,
   ensureInvoiceFolder,
   listGoogleWorkspaceConfigs,
   listExcelFilesInDrive,
   loadInvoiceRows,
+  loadSharedSuppliers,
   loadSupplierRows,
   loadWorkspaceConfig,
   loadWorkspaceConfigs,
@@ -31,11 +32,13 @@ import {
   selectWorkspaceConfig,
   setupGoogleWorkspace,
   updateDriveFile,
+  updateSharedSupplier,
   updateDriveSpreadsheet,
   uploadFileToDrive,
   uploadWorkbookToDrive,
   type DriveExcelFile,
   type GoogleWorkspaceConfig,
+  type SupplierRecord,
 } from './lib/googleWorkspace'
 import './App.css'
 
@@ -350,9 +353,17 @@ function App() {
   const [queueProgress, setQueueProgress] = useState<{ current: number; total: number; fileName: string } | null>(null)
   const [queueResults, setQueueResults] = useState<InvoiceQueueResult[]>([])
   const [currentQueueFileName, setCurrentQueueFileName] = useState('')
-  const [supplierLookup, setSupplierLookup] = useState<Record<string, string>>({})
   const [newSuppliers, setNewSuppliers] = useState<Array<{ nif: string; supplier: string }>>([])
   const [supplierLookupError, setSupplierLookupError] = useState('')
+  const [supplierRecords, setSupplierRecords] = useState<SupplierRecord[]>([])
+  const [showSupplierManager, setShowSupplierManager] = useState(false)
+  const [supplierSearch, setSupplierSearch] = useState('')
+  const [supplierDraft, setSupplierDraft] = useState({ nif: '', supplier: '' })
+  const [editingSupplierId, setEditingSupplierId] = useState('')
+  const [supplierDirectoryError, setSupplierDirectoryError] = useState('')
+  const [loadingSupplierDirectory, setLoadingSupplierDirectory] = useState(false)
+  const [savingSupplierDirectory, setSavingSupplierDirectory] = useState(false)
+  const [importingLegacySuppliers, setImportingLegacySuppliers] = useState(false)
   const [isParsingFiles, setIsParsingFiles] = useState(false)
   const [savingSuppliers, setSavingSuppliers] = useState(false)
   const [savingToGoogle, setSavingToGoogle] = useState(false)
@@ -416,6 +427,12 @@ function App() {
       return (new Date(right.date).getTime() || 0) - (new Date(left.date).getTime() || 0)
     })
   }, [monthFilteredInvoices, searchTerm, statusFilter])
+  const visibleSupplierRecords = useMemo(() => {
+    const query = supplierSearch.trim().toLocaleLowerCase()
+    return supplierRecords.filter((supplier) =>
+      supplier.nif.includes(query) || supplier.supplier.toLocaleLowerCase().includes(query),
+    )
+  }, [supplierRecords, supplierSearch])
   const decodeQrFromPdf = async (file: File): Promise<string[]> => {
     const readers = createQrReaders()
     const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise
@@ -503,18 +520,14 @@ function App() {
   const processInvoiceQueue = async (files: File[]) => {
     const results: InvoiceQueueResult[] = []
     let nextInvoices = [...invoices]
-    let knownSuppliers = { ...supplierLookup }
-    let supplierRowsLoaded = false
+    let knownSuppliers: Record<string, string> = {}
     let invoiceFolderId = ''
     const workspace = loadWorkspaceConfig()
 
-    for (const invoice of nextInvoices) {
-      const nif = normalizeNif(invoice.nif ?? '')
-      if (nif && invoice.supplier) knownSuppliers[nif] = invoice.supplier
+    const sharedSuppliers = await loadSharedSuppliers(false, user?.role === 'admin')
+    for (const supplier of sharedSuppliers) {
+      knownSuppliers[normalizeNif(supplier.nif)] = supplier.supplier
     }
-
-    setSupplierLookup(knownSuppliers)
-
     for (const [fileIndex, file] of files.entries()) {
       setQueueProgress({ current: fileIndex + 1, total: files.length, fileName: file.name })
       setCurrentQueueFileName(file.name)
@@ -528,15 +541,6 @@ function App() {
         if (!user) throw new Error('Inicia sessão antes de processar faturas.')
         if (!workspace && !driveWorkbook) {
           throw new Error('Importa uma folha Excel do Drive ou configura o Google Workspace antes de guardar.')
-        }
-
-        if (workspace && !supplierRowsLoaded) {
-          const supplierRows = await loadSupplierRows(workspace.spreadsheetId)
-          for (const supplier of supplierRows) {
-            knownSuppliers[normalizeNif(supplier.nif)] = supplier.supplier
-          }
-          supplierRowsLoaded = true
-          setSupplierLookup(knownSuppliers)
         }
 
         let fieldsForFile: InvoiceQrFields[]
@@ -591,10 +595,6 @@ function App() {
             .filter((nif) => /^\d{9}$/.test(nif) && !knownSuppliers[nif]),
         )]
         if (missingNifs.length) {
-          if (!workspace) {
-            throw new Error('Configura o Google Workspace para associar novos NIF a fornecedores.')
-          }
-
           const supplierResult = await requestSupplierDetails(
             missingNifs.map((nif) => ({ nif, supplier: '' })),
           )
@@ -613,7 +613,6 @@ function App() {
           for (const supplier of supplierResult.suppliers) {
             knownSuppliers[normalizeNif(supplier.nif)] = supplier.supplier
           }
-          setSupplierLookup(knownSuppliers)
         }
 
         const fileReference = file.name.replace(/\.[^.]+$/, '').trim()
@@ -769,7 +768,6 @@ function App() {
     const failedCount = results.filter((result) => result.status === 'failed').length
     setInvoiceQrFields([])
     setManualInvoiceIndexes([])
-    setSupplierLookup({})
     setSupplierLookupError('')
     setQueueProgress(null)
     setCurrentQueueFileName('')
@@ -791,7 +789,6 @@ function App() {
     setInvoiceQrFields([])
     setManualInvoiceIndexes([])
     setShowManualInvoiceDialog(false)
-    setSupplierLookup({})
     setNewSuppliers([])
     setSupplierLookupError('')
     setIsProcessingQueue(true)
@@ -827,34 +824,18 @@ function App() {
 
   const handleSaveNewSuppliers = async () => {
     const suppliers = newSuppliers.map(({ nif, supplier }) => ({ nif, supplier: supplier.trim() }))
-    if (suppliers.some((supplier) => !supplier.supplier)) {
-      setWorkspaceError('Preenche o nome de cada fornecedor antes de guardar.')
-      return
-    }
-
-    const workspace = loadWorkspaceConfig()
-    if (!workspace) {
-      const message = 'Configura o Google Workspace para guardar os fornecedores.'
-      setSupplierLookupError(message)
-      setWorkspaceError(message)
-      const resolve = supplierResolverRef.current
-      supplierResolverRef.current = null
-      setNewSuppliers([])
-      resolve?.({ suppliers: [], error: message })
+    if (suppliers.some(({ nif, supplier }) => !/^\d{9}$/.test(nif) || !supplier)) {
+      setWorkspaceError('Cada fornecedor deve ter um NIF de 9 dígitos e um nome.')
       return
     }
 
     setSavingSuppliers(true)
     setWorkspaceError('')
     try {
-      await appendSupplierRows(workspace.spreadsheetId, suppliers)
-      setSupplierLookup((current) => ({
-        ...current,
-        ...Object.fromEntries(suppliers.map(({ nif, supplier }) => [normalizeNif(nif), supplier])),
-      }))
+      await appendSharedSuppliers(suppliers, user?.role === 'admin')
       setNewSuppliers([])
       setSupplierLookupError('')
-      setWorkspaceSuccess(`${suppliers.length} fornecedor(es) adicionado(s) à lista.`)
+      setWorkspaceSuccess(`${suppliers.length} fornecedor(es) adicionado(s) ao diretório partilhado.`)
       const resolve = supplierResolverRef.current
       supplierResolverRef.current = null
       resolve?.({ suppliers })
@@ -862,12 +843,173 @@ function App() {
       console.error('Erro ao guardar fornecedores:', error)
       const message = error instanceof Error ? error.message : 'Não foi possível guardar os fornecedores.'
       setWorkspaceError(message)
+      setSupplierLookupError(message)
       const resolve = supplierResolverRef.current
       supplierResolverRef.current = null
       setNewSuppliers([])
       resolve?.({ suppliers: [], error: message })
     } finally {
       setSavingSuppliers(false)
+    }
+  }
+
+  const refreshSupplierDirectory = async () => {
+    setLoadingSupplierDirectory(true)
+    setSupplierDirectoryError('')
+    try {
+      const records = await loadSharedSuppliers(true, user?.role === 'admin')
+      setSupplierRecords(records)
+      return records
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Não foi possível carregar os fornecedores.'
+      setSupplierDirectoryError(message)
+      throw error
+    } finally {
+      setLoadingSupplierDirectory(false)
+    }
+  }
+
+  const handleOpenSupplierManager = () => {
+    setShowSupplierManager(true)
+    setSupplierDraft({ nif: '', supplier: '' })
+    setEditingSupplierId('')
+    void refreshSupplierDirectory()
+  }
+
+  const handleSaveSupplierRecord = async () => {
+    const nif = normalizeNif(supplierDraft.nif)
+    const supplier = supplierDraft.supplier.trim()
+    if (!/^\d{9}$/.test(nif) || !supplier) {
+      setSupplierDirectoryError('Indica um NIF com 9 dígitos e o nome do fornecedor.')
+      return
+    }
+
+    setSavingSupplierDirectory(true)
+    setSupplierDirectoryError('')
+    try {
+      if (editingSupplierId) {
+        const currentSupplier = supplierRecords.find((record) => record.id === editingSupplierId)
+        if (!currentSupplier) throw new Error('O fornecedor selecionado já não existe.')
+        await updateSharedSupplier(
+          editingSupplierId,
+          { nif, supplier, is_active: currentSupplier.is_active },
+          user?.role === 'admin',
+        )
+      } else {
+        await appendSharedSuppliers([{ nif, supplier }], user?.role === 'admin')
+      }
+
+      await refreshSupplierDirectory()
+      setSupplierDraft({ nif: '', supplier: '' })
+      setEditingSupplierId('')
+      setWorkspaceSuccess(editingSupplierId ? 'Fornecedor atualizado.' : 'Fornecedor adicionado ao diretório partilhado.')
+    } catch (error) {
+      setSupplierDirectoryError(error instanceof Error ? error.message : 'Não foi possível guardar o fornecedor.')
+    } finally {
+      setSavingSupplierDirectory(false)
+    }
+  }
+
+  const handleToggleSupplierActive = async (record: SupplierRecord) => {
+    if (record.is_active && !window.confirm(
+      `Remover ${record.supplier} do diretório ativo? As faturas existentes não serão alteradas.`,
+    )) {
+      return
+    }
+
+    setSavingSupplierDirectory(true)
+    setSupplierDirectoryError('')
+    try {
+      await updateSharedSupplier(
+        record.id,
+        { nif: record.nif, supplier: record.supplier, is_active: !record.is_active },
+        user?.role === 'admin',
+      )
+      await refreshSupplierDirectory()
+      setWorkspaceSuccess(record.is_active ? 'Fornecedor removido do diretório ativo.' : 'Fornecedor reativado.')
+    } catch (error) {
+      setSupplierDirectoryError(error instanceof Error ? error.message : 'Não foi possível atualizar o fornecedor.')
+    } finally {
+      setSavingSupplierDirectory(false)
+    }
+  }
+
+  const handleImportLegacySuppliers = async () => {
+    if (!workspaceConfigs.length) {
+      setSupplierDirectoryError('Não há estruturas configuradas para importar.')
+      return
+    }
+
+    setImportingLegacySuppliers(true)
+    setSupplierDirectoryError('')
+    try {
+      const existingRecords = await loadSharedSuppliers(true, user?.role === 'admin')
+      const existingByNif = new Map(existingRecords.map((record) => [record.nif, record]))
+      const legacyNames = new Map<string, Map<string, string>>()
+      let invalidRows = 0
+
+      for (const workspace of workspaceConfigs) {
+        const rows = await loadSupplierRows(workspace.spreadsheetId)
+        for (const row of rows) {
+          const nif = normalizeNif(row.nif)
+          const supplier = row.supplier.trim()
+          if (!/^\d{9}$/.test(nif) || !supplier) {
+            invalidRows += 1
+            continue
+          }
+          const names = legacyNames.get(nif) ?? new Map<string, string>()
+          names.set(supplier.toLocaleLowerCase(), supplier)
+          legacyNames.set(nif, names)
+        }
+      }
+
+      const toInsert: Array<{ nif: string; supplier: string }> = []
+      const toReactivate: SupplierRecord[] = []
+      const conflicts: string[] = []
+
+      for (const [nif, names] of legacyNames) {
+        const matchingNames = [...names.values()]
+        const existing = existingByNif.get(nif)
+        if (matchingNames.length > 1) {
+          conflicts.push(`${nif}: ${matchingNames.join(' / ')}`)
+          continue
+        }
+
+        const legacyName = matchingNames[0]
+        if (existing) {
+          if (existing.supplier.trim().toLocaleLowerCase() !== legacyName.toLocaleLowerCase()) {
+            conflicts.push(`${nif}: base "${existing.supplier}" / Excel "${legacyName}"`)
+          } else if (!existing.is_active) {
+            toReactivate.push(existing)
+          }
+          continue
+        }
+
+        toInsert.push({ nif, supplier: legacyName })
+      }
+
+      await appendSharedSuppliers(toInsert, user?.role === 'admin')
+      for (const record of toReactivate) {
+        await updateSharedSupplier(
+          record.id,
+          { nif: record.nif, supplier: record.supplier, is_active: true },
+          user?.role === 'admin',
+        )
+      }
+      await refreshSupplierDirectory()
+      setWorkspaceSuccess(
+        `${toInsert.length} fornecedor(es) importado(s), ${toReactivate.length} reativado(s) de ${workspaceConfigs.length} estrutura(s).`,
+      )
+      setSupplierDirectoryError([
+        conflicts.length ? `Conflitos por rever: ${conflicts.join('; ')}.` : '',
+        invalidRows ? `${invalidRows} linha(s) ignorada(s) por NIF ou nome inválido.` : '',
+      ].filter(Boolean).join(' '))
+    } catch (error) {
+      setSupplierDirectoryError(error instanceof Error
+        ? `A importação não foi concluída: ${error.message}`
+        : 'A importação não foi concluída.')
+    } finally {
+      setImportingLegacySuppliers(false)
     }
   }
 
@@ -1224,7 +1366,6 @@ function App() {
     setInvoiceQrFields([])
     setManualInvoiceIndexes([])
     setShowManualInvoiceDialog(false)
-    setSupplierLookup({})
     setNewSuppliers([])
     setSupplierLookupError('')
     setQrValidation({ errors: [], warnings: [] })
@@ -1280,7 +1421,6 @@ function App() {
       setInvoiceQrFields([])
       setManualInvoiceIndexes([])
       setShowManualInvoiceDialog(false)
-      setSupplierLookup({})
       setNewSuppliers([])
       setSupplierLookupError('')
       setQrValidation({ errors: [], warnings: [] })
@@ -1565,6 +1705,9 @@ function App() {
           </div>
 
           <div className="topbar-actions">
+            <button type="button" className="secondary-button" onClick={handleOpenSupplierManager}>
+              Fornecedores
+            </button>
             <button type="button" className="secondary-button" onClick={handleBrowseExcelFiles} disabled={loadingExcelFiles}>
               {loadingExcelFiles ? 'A procurar…' : 'Procurar Excel'}
             </button>
@@ -1896,6 +2039,134 @@ function App() {
           </article>
         </section>
       </main>
+      {showSupplierManager && (
+        <div className="supplier-modal-backdrop">
+          <section className="supplier-modal supplier-directory-modal" role="dialog" aria-modal="true" aria-labelledby="supplier-directory-title">
+            <p className="eyebrow">Diretório partilhado</p>
+            <h2 id="supplier-directory-title">Fornecedores</h2>
+            <p>Esta lista é comum a todas as estruturas. Fornecedores removidos ficam inativos para preservar o histórico.</p>
+            <div className="supplier-directory-form">
+              <label className="field">
+                <span>NIF</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={9}
+                  value={supplierDraft.nif}
+                  onChange={(event) => {
+                    setSupplierDraft((current) => ({ ...current, nif: event.target.value.replace(/\D/g, '').slice(0, 9) }))
+                    setSupplierDirectoryError('')
+                  }}
+                  placeholder="9 dígitos"
+                />
+              </label>
+              <label className="field">
+                <span>Fornecedor</span>
+                <input
+                  type="text"
+                  value={supplierDraft.supplier}
+                  onChange={(event) => {
+                    setSupplierDraft((current) => ({ ...current, supplier: event.target.value }))
+                    setSupplierDirectoryError('')
+                  }}
+                  placeholder="Nome do fornecedor"
+                />
+              </label>
+              <div className="supplier-directory-form-actions">
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={() => void handleSaveSupplierRecord()}
+                  disabled={savingSupplierDirectory || loadingSupplierDirectory}
+                >
+                  {savingSupplierDirectory ? 'A guardar…' : editingSupplierId ? 'Guardar edição' : 'Adicionar'}
+                </button>
+                {editingSupplierId && (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => {
+                      setEditingSupplierId('')
+                      setSupplierDraft({ nif: '', supplier: '' })
+                      setSupplierDirectoryError('')
+                    }}
+                    disabled={savingSupplierDirectory}
+                  >
+                    Cancelar edição
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="supplier-directory-toolbar">
+              <label className="field">
+                <span>Pesquisar por nome ou NIF</span>
+                <input
+                  type="search"
+                  value={supplierSearch}
+                  onChange={(event) => setSupplierSearch(event.target.value)}
+                  placeholder="Pesquisar fornecedores"
+                />
+              </label>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => void handleImportLegacySuppliers()}
+                disabled={importingLegacySuppliers || loadingSupplierDirectory || savingSupplierDirectory}
+              >
+                {importingLegacySuppliers ? 'A importar…' : 'Importar listas antigas'}
+              </button>
+            </div>
+            {supplierDirectoryError && <div className="warning-banner" role="alert">{supplierDirectoryError}</div>}
+            {loadingSupplierDirectory ? (
+              <p role="status">A carregar fornecedores…</p>
+            ) : (
+              <div className="supplier-directory-list">
+                {visibleSupplierRecords.length ? visibleSupplierRecords.map((record) => (
+                  <div key={record.id} className={record.is_active ? 'supplier-directory-row' : 'supplier-directory-row inactive'}>
+                    <div>
+                      <strong>{record.supplier}</strong>
+                      <span>{record.nif} · {record.is_active ? 'Ativo' : 'Inativo'}</span>
+                    </div>
+                    <div className="supplier-directory-row-actions">
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => {
+                          setEditingSupplierId(record.id)
+                          setSupplierDraft({ nif: record.nif, supplier: record.supplier })
+                          setSupplierDirectoryError('')
+                        }}
+                        disabled={savingSupplierDirectory}
+                      >
+                        Editar
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => void handleToggleSupplierActive(record)}
+                        disabled={savingSupplierDirectory}
+                      >
+                        {record.is_active ? 'Eliminar' : 'Reativar'}
+                      </button>
+                    </div>
+                  </div>
+                )) : (
+                  <p>{supplierSearch ? 'Nenhum fornecedor corresponde à pesquisa.' : 'Ainda não há fornecedores no diretório.'}</p>
+                )}
+              </div>
+            )}
+            <div className="supplier-modal-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => setShowSupplierManager(false)}
+              >
+                Fechar
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       {editingInvoice && (
         <div className="supplier-modal-backdrop">
           <section className="supplier-modal" role="dialog" aria-modal="true" aria-labelledby="edit-invoice-modal-title">
@@ -2129,7 +2400,8 @@ function App() {
                 type="button"
                 className="primary-button"
                 onClick={handleSaveNewSuppliers}
-                disabled={savingSuppliers || newSuppliers.some((entry) => !entry.supplier.trim())}
+                disabled={savingSuppliers || newSuppliers.some((entry) =>
+                  !/^\d{9}$/.test(entry.nif) || !entry.supplier.trim())}
               >
                 {savingSuppliers ? 'A guardar…' : 'Adicionar fornecedores'}
               </button>

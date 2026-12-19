@@ -736,7 +736,10 @@ td {
   border: 1px solid #dbe4f0;
   border-radius: 7px;
   background: white;
-  font: 700 17px/1 inherit;
+  font: inherit;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1;
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
 }
@@ -1121,6 +1124,25 @@ td {
     padding: 18px;
   }
 
+  .supplier-directory-form {
+    grid-template-columns: 1fr;
+  }
+
+  .supplier-directory-form-actions,
+  .supplier-directory-toolbar,
+  .supplier-directory-row {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .supplier-directory-toolbar .field {
+    max-width: none;
+  }
+
+  .supplier-directory-row-actions {
+    justify-content: flex-end;
+  }
+
   .invoice-row-upload {
     min-height: 36px;
     display: inline-flex;
@@ -1152,6 +1174,79 @@ td {
   background: #fff;
   color: #0f172a;
   box-shadow: 0 24px 60px rgba(15, 23, 42, 0.2);
+}
+
+.supplier-directory-modal {
+  width: min(780px, 100%);
+}
+
+.supplier-directory-form {
+  display: grid;
+  grid-template-columns: minmax(150px, 0.7fr) minmax(200px, 1.3fr) auto;
+  align-items: end;
+  gap: 12px;
+  margin: 20px 0;
+}
+
+.supplier-directory-form-actions,
+.supplier-directory-toolbar,
+.supplier-directory-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.supplier-directory-form-actions .primary-button,
+.supplier-directory-form-actions .secondary-button,
+.supplier-directory-toolbar > .secondary-button,
+.supplier-directory-row-actions .secondary-button {
+  padding: 8px 10px;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.supplier-directory-toolbar {
+  justify-content: space-between;
+  margin: 16px 0 10px;
+}
+
+.supplier-directory-toolbar .field {
+  flex: 1;
+  max-width: 420px;
+}
+
+.supplier-directory-list {
+  max-height: min(42vh, 360px);
+  overflow: auto;
+  border-top: 1px solid #e5ebf4;
+}
+
+.supplier-directory-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 4px;
+  border-bottom: 1px solid #edf2f7;
+}
+
+.supplier-directory-row > div:first-child {
+  display: grid;
+  gap: 3px;
+}
+
+.supplier-directory-row strong {
+  color: #0f172a;
+  font-size: 0.88rem;
+}
+
+.supplier-directory-row span {
+  color: #64748b;
+  font-size: 0.76rem;
+}
+
+.supplier-directory-row.inactive {
+  opacity: 0.62;
 }
 
 .supplier-modal h2 {

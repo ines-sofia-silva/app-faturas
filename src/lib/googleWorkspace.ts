@@ -11,6 +11,14 @@ export type GoogleWorkspaceConfig = {
   spreadsheetId: string
 }
 
+export type SupplierRecord = {
+  id: string
+  nif: string
+  supplier: string
+  is_active: boolean
+  rowNumber: number
+}
+
 const CONFIGS_KEY = 'app-faturas-google-workspaces'
 const ACTIVE_CONFIG_KEY = 'app-faturas-active-workspace'
 const LEGACY_CONFIG_KEY = 'app-faturas-google-workspace'
@@ -394,9 +402,19 @@ const ensureMonthlyInvoiceSheets = async (accessToken: string, spreadsheetId: st
 }
 
 const moveSpreadsheetToFolder = async (accessToken: string, spreadsheetId: string, folderId: string) => {
+  const file = await googleFetch(
+    accessToken,
+    `https://www.googleapis.com/drive/v3/files/${spreadsheetId}?fields=parents`,
+  ) as { parents?: string[] }
+  const removeParents = file.parents?.map(encodeURIComponent).join(',') ?? ''
+  const moveParameters = new URLSearchParams({
+    addParents: folderId,
+    fields: 'id,parents',
+  })
+  if (removeParents) moveParameters.set('removeParents', removeParents)
   await googleFetch(
     accessToken,
-    `https://www.googleapis.com/drive/v3/files/${spreadsheetId}?addParents=${encodeURIComponent(folderId)}&fields=id,parents`,
+    `https://www.googleapis.com/drive/v3/files/${spreadsheetId}?${moveParameters.toString()}`,
     { method: 'PATCH', body: JSON.stringify({}) },
   )
 }
@@ -410,6 +428,144 @@ const shareWithUsers = async (accessToken: string, fileId: string, emails: strin
       if (!String(error.message).includes('alreadyExists')) throw error
     })
   }
+}
+
+const getSharedSupplierSpreadsheet = async (admin: boolean) => {
+  const accessToken = await requestGoogleAccessToken()
+  const title = 'Faturas - Fornecedores'
+  const query = encodeURIComponent(
+    `name='${escapeQuery(title)}' and mimeType='application/vnd.google-apps.spreadsheet' and trashed=false`,
+  )
+  const data = await googleFetch(
+    accessToken,
+    `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id,name)&pageSize=100&corpora=allDrives&includeItemsFromAllDrives=true&supportsAllDrives=true`,
+  ) as { files?: Array<{ id: string; name: string }> }
+  const matches = data.files ?? []
+
+  if (matches.length > 1) {
+    throw new Error(`Encontrei mais de um ficheiro "${title}" no Drive. Deixa apenas um com este nome.`)
+  }
+  if (matches[0]) return { accessToken, spreadsheetId: matches[0].id }
+  if (!admin) {
+    throw new Error('O diretório partilhado ainda não foi criado. Pede ao administrador para abrir Fornecedores.')
+  }
+
+  const driveRoot = await createFolder(accessToken, 'Faturas')
+  const created = await googleFetch(accessToken, 'https://sheets.googleapis.com/v4/spreadsheets', {
+    method: 'POST',
+    body: JSON.stringify({
+      properties: { title },
+      sheets: [{ properties: { sheetId: 0, title: 'Fornecedores', gridProperties: { frozenRowCount: 1 } } }],
+    }),
+  }) as { spreadsheetId: string }
+
+  await moveSpreadsheetToFolder(accessToken, created.spreadsheetId, driveRoot.id)
+  await googleFetch(
+    accessToken,
+    `https://sheets.googleapis.com/v4/spreadsheets/${created.spreadsheetId}/values/'Fornecedores'!A1:D1?valueInputOption=RAW`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [['ID', 'NIF', 'Fornecedor', 'Ativo']] }),
+    },
+  )
+  const authorizedEmails = (import.meta.env.VITE_AUTHORIZED_USERS ?? '')
+    .split(',')
+    .map((email) => email.trim())
+    .filter(Boolean)
+  await shareWithUsers(accessToken, created.spreadsheetId, authorizedEmails)
+  return { accessToken, spreadsheetId: created.spreadsheetId }
+}
+
+export const loadSharedSuppliers = async (
+  includeInactive = false,
+  admin = false,
+): Promise<SupplierRecord[]> => {
+  const { accessToken, spreadsheetId } = await getSharedSupplierSpreadsheet(admin)
+  const range = encodeURIComponent("'Fornecedores'!A2:D10000")
+  const data = await googleFetch(
+    accessToken,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}`,
+  ) as { values?: unknown[][] }
+
+  return (data.values ?? [])
+    .map((row, index) => ({
+      id: String(row[0] ?? '').trim(),
+      nif: String(row[1] ?? '').trim(),
+      supplier: String(row[2] ?? '').trim(),
+      is_active: String(row[3] ?? '').trim().toLowerCase() !== 'não',
+      rowNumber: index + 2,
+    }))
+    .filter((supplier) => supplier.id && supplier.nif && supplier.supplier)
+    .filter((supplier) => includeInactive || supplier.is_active)
+}
+
+export const appendSharedSuppliers = async (
+  suppliers: Array<{ nif: string; supplier: string }>,
+  admin = false,
+): Promise<void> => {
+  if (!suppliers.length) return
+  const existing = await loadSharedSuppliers(true, admin)
+  const existingNifs = new Set(existing.map((record) => record.nif.replace(/\D/g, '')))
+  const batchNifs = new Set<string>()
+  for (const record of suppliers) {
+    const nif = record.nif.replace(/\D/g, '')
+    if (!/^\d{9}$/.test(nif) || !record.supplier.trim()) {
+      throw new Error('Cada fornecedor deve ter um NIF de 9 dígitos e um nome.')
+    }
+    if (existingNifs.has(nif) || batchNifs.has(nif)) {
+      throw new Error(`Já existe um fornecedor com o NIF ${nif}.`)
+    }
+    batchNifs.add(nif)
+  }
+
+  const { accessToken, spreadsheetId } = await getSharedSupplierSpreadsheet(admin)
+  const range = encodeURIComponent("'Fornecedores'!A:D")
+  await googleFetch(
+    accessToken,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        majorDimension: 'ROWS',
+        values: suppliers.map(({ nif, supplier }) => [
+          globalThis.crypto?.randomUUID?.() ?? `SUP-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+          nif,
+          supplier,
+          'Sim',
+        ]),
+      }),
+    },
+  )
+}
+
+export const updateSharedSupplier = async (
+  id: string,
+  supplier: { nif: string; supplier: string; is_active: boolean },
+  admin = false,
+): Promise<void> => {
+  const records = await loadSharedSuppliers(true, admin)
+  const record = records.find((current) => current.id === id)
+  if (!record) throw new Error('O fornecedor selecionado já não existe no diretório partilhado.')
+  const nif = supplier.nif.replace(/\D/g, '')
+  if (!/^\d{9}$/.test(nif) || !supplier.supplier.trim()) {
+    throw new Error('O fornecedor deve ter um NIF de 9 dígitos e um nome.')
+  }
+  if (records.some((current) => current.id !== id && current.nif.replace(/\D/g, '') === nif)) {
+    throw new Error(`Já existe um fornecedor com o NIF ${nif}.`)
+  }
+
+  const { accessToken, spreadsheetId } = await getSharedSupplierSpreadsheet(admin)
+  const range = encodeURIComponent(`'Fornecedores'!A${record.rowNumber}:D${record.rowNumber}`)
+  await googleFetch(
+    accessToken,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueInputOption=RAW`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        values: [[record.id, nif, supplier.supplier.trim(), supplier.is_active ? 'Sim' : 'Não']],
+      }),
+    },
+  )
 }
 
 export const setupGoogleWorkspace = async (name: string): Promise<GoogleWorkspaceConfig> => {
@@ -750,7 +906,7 @@ export const loadInvoiceRows = async (spreadsheetId: string): Promise<unknown[][
 
 export const loadSupplierRows = async (spreadsheetId: string): Promise<Array<{ nif: string; supplier: string }>> => {
   const accessToken = await requestGoogleAccessToken()
-  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Fornecedores', 1)
+  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Fornecedores', -1)
   const data = await googleFetch(
     accessToken,
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A2:B10000')}`,
@@ -759,27 +915,6 @@ export const loadSupplierRows = async (spreadsheetId: string): Promise<Array<{ n
   return (data.values ?? [])
     .map((row) => ({ nif: String(row[0] ?? '').trim(), supplier: String(row[1] ?? '').trim() }))
     .filter((entry) => entry.nif && entry.supplier)
-}
-
-export const appendSupplierRows = async (
-  spreadsheetId: string,
-  suppliers: Array<{ nif: string; supplier: string }>,
-): Promise<void> => {
-  if (!suppliers.length) return
-
-  const accessToken = await requestGoogleAccessToken()
-  const sheetName = await getSpreadsheetSheetName(accessToken, spreadsheetId, 'Fornecedores', 1)
-  await googleFetch(
-    accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeSheetRange(sheetName, 'A:B')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        majorDimension: 'ROWS',
-        values: suppliers.map(({ nif, supplier }) => [nif, supplier]),
-      }),
-    },
-  )
 }
 
 export const saveInvoiceRows = async (spreadsheetId: string, rows: unknown[][]): Promise<void> => {

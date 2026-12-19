@@ -30,3 +30,9 @@ If you are developing a production application, we recommend enabling type-aware
 ```
 
 See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+
+## Shared supplier directory
+
+The supplier directory is stored in one Google Sheets file named **Faturas - Fornecedores** inside the Google Drive `Faturas/` folder. The first admin to open **Fornecedores** creates the file; the app shares it with the addresses in `VITE_AUTHORIZED_USERS`. Other users must use one of those Google accounts. No extra database service, account, or key is required.
+
+Use **Importar listas antigas** once to merge supplier tabs from all configured structures. Conflicting NIF/name pairs are skipped and reported for review. Removing a supplier marks it inactive, so historical invoice data remains unchanged.
