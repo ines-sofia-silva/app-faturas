@@ -357,6 +357,7 @@ function App() {
   const [savingSuppliers, setSavingSuppliers] = useState(false)
   const [savingToGoogle, setSavingToGoogle] = useState(false)
   const [savingTable, setSavingTable] = useState(false)
+  const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null)
   const formRef = useRef<HTMLFormElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const googleButtonRef = useRef<HTMLDivElement | null>(null)
@@ -1028,6 +1029,96 @@ function App() {
 
   }
 
+  const persistInvoiceList = async (updatedInvoices: Invoice[]) => {
+    const workspace = loadWorkspaceConfig()
+    if (!driveWorkbook && !workspace) {
+      throw new Error('Importa um Excel do Drive ou configura primeiro o Google Workspace.')
+    }
+
+    if (driveWorkbook) {
+      await persistDriveWorkbookRows(driveWorkbook, updatedInvoices, user.name)
+    } else if (workspace) {
+      await saveInvoiceRows(workspace.spreadsheetId, buildWorkspaceSheetRows(updatedInvoices, user.name))
+    }
+  }
+
+  const handleEditInvoice = (invoice: Invoice) => {
+    setEditingInvoice({ ...invoice })
+  }
+
+  const updateEditingInvoice = (field: keyof Invoice, value: string) => {
+    setEditingInvoice((current) => {
+      if (!current) return current
+      if (field === 'amount') return { ...current, amount: Number(value) || 0 }
+      if (field === 'status') return { ...current, status: value as InvoiceStatus }
+      return { ...current, [field]: value }
+    })
+  }
+
+  const handleSaveEditedInvoice = async () => {
+    if (!editingInvoice) return
+    if (!editingInvoice.ref.trim() || !editingInvoice.supplier.trim() || !editingInvoice.date) {
+      setWorkspaceError('Preenche o fornecedor, o número da fatura e a data de emissão.')
+      return
+    }
+
+    const amount = Number(editingInvoice.amount)
+    if (!Number.isFinite(amount)) {
+      setWorkspaceError('O valor da fatura não é válido.')
+      return
+    }
+
+    const updatedInvoice = {
+      ...editingInvoice,
+      ref: editingInvoice.ref.trim(),
+      supplier: editingInvoice.supplier.trim(),
+      nif: editingInvoice.nif?.trim() ?? '',
+      documentType: editingInvoice.documentType?.trim() ?? '',
+      atcud: editingInvoice.atcud?.trim() ?? '',
+      base: editingInvoice.base?.trim() ?? '',
+      iva: editingInvoice.iva?.trim() ?? '',
+      amount,
+      paidDate: editingInvoice.status === 'Paga'
+        ? editingInvoice.paidDate || new Date().toISOString().slice(0, 10)
+        : '',
+    }
+    const updatedInvoices = invoices.map((invoice) =>
+      invoice.id === updatedInvoice.id ? updatedInvoice : invoice,
+    )
+
+    setSavingTable(true)
+    setWorkspaceError('')
+    try {
+      await persistInvoiceList(updatedInvoices)
+      setInvoices(updatedInvoices)
+      setEditingInvoice(null)
+      setWorkspaceSuccess(`Fatura ${updatedInvoice.ref} atualizada.`)
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível atualizar a fatura.')
+    } finally {
+      setSavingTable(false)
+    }
+  }
+
+  const handleDeleteInvoice = async (invoice: Invoice) => {
+    if (!window.confirm(`Eliminar a fatura ${invoice.ref || invoice.supplier}? Esta ação não pode ser anulada.`)) {
+      return
+    }
+
+    const updatedInvoices = invoices.filter((current) => current.id !== invoice.id)
+    setSavingTable(true)
+    setWorkspaceError('')
+    try {
+      await persistInvoiceList(updatedInvoices)
+      setInvoices(updatedInvoices)
+      setWorkspaceSuccess(`Fatura ${invoice.ref} eliminada.`)
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Não foi possível eliminar a fatura.')
+    } finally {
+      setSavingTable(false)
+    }
+  }
+
   const handleExport = async () => {
     const headers = [
       'Nome',
@@ -1586,12 +1677,13 @@ function App() {
                     <th>IVA (€)</th>
                     <th>ATCUD</th>
                     <th>Pago em</th>
+                    <th>Ações</th>
                   </tr>
                 </thead>
                 <tbody>
                   {visibleInvoices.length === 0 ? (
                     <tr>
-                      <td colSpan={13} className="empty-state">
+                      <td colSpan={14} className="empty-state">
                         Nenhuma fatura encontrada com estes critérios.
                       </td>
                     </tr>
@@ -1669,6 +1761,30 @@ function App() {
                         <td data-label="IVA (€)">{invoice.iva || '—'}</td>
                         <td data-label="ATCUD">{invoice.atcud || '—'}</td>
                         <td data-label="Pago em">{invoice.paidDate ? formatDate(invoice.paidDate) : '—'}</td>
+                        <td data-label="Ações">
+                          <div className="invoice-row-actions invoice-row-icon-actions">
+                            <button
+                              type="button"
+                              className="invoice-icon-button invoice-edit-button"
+                              onClick={() => handleEditInvoice(invoice)}
+                              title={`Editar fatura ${invoice.ref}`}
+                              aria-label={`Editar fatura ${invoice.ref}`}
+                              disabled={savingTable}
+                            >
+                              <span aria-hidden="true">✎</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="invoice-icon-button invoice-delete-button"
+                              onClick={() => void handleDeleteInvoice(invoice)}
+                              title={`Eliminar fatura ${invoice.ref}`}
+                              aria-label={`Eliminar fatura ${invoice.ref}`}
+                              disabled={savingTable}
+                            >
+                              <span aria-hidden="true">×</span>
+                            </button>
+                          </div>
+                        </td>
                       </tr>
                     ))
                   )}
@@ -1780,6 +1896,120 @@ function App() {
           </article>
         </section>
       </main>
+      {editingInvoice && (
+        <div className="supplier-modal-backdrop">
+          <section className="supplier-modal" role="dialog" aria-modal="true" aria-labelledby="edit-invoice-modal-title">
+            <p className="eyebrow">Editar fatura</p>
+            <h2 id="edit-invoice-modal-title">{editingInvoice.ref || 'Dados da fatura'}</h2>
+            <div className="supplier-modal-fields edit-invoice-grid">
+              <label className="field">
+                <span>Fornecedor</span>
+                <input
+                  type="text"
+                  value={editingInvoice.supplier}
+                  onChange={(event) => updateEditingInvoice('supplier', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>N.º da fatura</span>
+                <input
+                  type="text"
+                  value={editingInvoice.ref}
+                  onChange={(event) => updateEditingInvoice('ref', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Data de emissão</span>
+                <input
+                  type="date"
+                  value={editingInvoice.date}
+                  onChange={(event) => updateEditingInvoice('date', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Valor (€)</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={editingInvoice.amount}
+                  onChange={(event) => updateEditingInvoice('amount', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Estado</span>
+                <select
+                  value={editingInvoice.status}
+                  onChange={(event) => updateEditingInvoice('status', event.target.value)}
+                >
+                  {statusOptions.map((status) => (
+                    <option key={status} value={status}>{status}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>NIF</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={editingInvoice.nif ?? ''}
+                  onChange={(event) => updateEditingInvoice('nif', event.target.value.replace(/\D/g, '').slice(0, 9))}
+                />
+              </label>
+              <label className="field">
+                <span>Tipo de documento</span>
+                <input
+                  type="text"
+                  value={editingInvoice.documentType ?? ''}
+                  onChange={(event) => updateEditingInvoice('documentType', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>ATCUD</span>
+                <input
+                  type="text"
+                  value={editingInvoice.atcud ?? ''}
+                  onChange={(event) => updateEditingInvoice('atcud', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Base (€)</span>
+                <input
+                  type="text"
+                  value={editingInvoice.base ?? ''}
+                  onChange={(event) => updateEditingInvoice('base', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>IVA (€)</span>
+                <input
+                  type="text"
+                  value={editingInvoice.iva ?? ''}
+                  onChange={(event) => updateEditingInvoice('iva', event.target.value)}
+                />
+              </label>
+            </div>
+            {workspaceError && <div className="warning-banner">{workspaceError}</div>}
+            <div className="supplier-modal-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => setEditingInvoice(null)}
+                disabled={savingTable}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => void handleSaveEditedInvoice()}
+                disabled={savingTable}
+              >
+                {savingTable ? 'A guardar…' : 'Guardar alterações'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       {showManualInvoiceDialog && (
         <div className="supplier-modal-backdrop">
           <section className="supplier-modal" role="dialog" aria-modal="true" aria-labelledby="manual-invoice-modal-title">
